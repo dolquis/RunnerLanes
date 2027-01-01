@@ -1,0 +1,34 @@
+# How a batch is placed
+
+A batch contains jobs that can start together. Dependency order and the test command belong to the calling workflow. For example, three independent checks can start after a selector, then a single required check can inspect all three outcomes.
+
+## Implemented contract
+
+The [planner](../crates/planner/src/lib.rs) takes an ordered list of targets and an inventory. `HostedOnly` bypasses local placement. `Trusted` assumes the caller already verified both policy and availability. This enum is an API input, never proof of trust.
+
+* A host is a physical machine with a stable ID. An empty target list means unavailable. Empty IDs or duplicates after trimming and ASCII case folding send the batch to Hosted.
+* A compatible edge requires the exact OS and architecture. The planner can reassign an earlier job to a different compatible host. Each physical host appears in at most one local result.
+* Results follow job order. `Hosted` denotes the caller's compatible fallback, not a GitHub label. Reject an invalid fallback configuration before dispatch.
+* The objective is maximum local job count in a single snapshot. This model does not predict the fastest finish or coordinate concurrent workflow runs.
+
+## Planned integration
+
+| Layer | Responsibility | Failure behavior |
+| --- | --- | --- |
+| Trusted policy | Define allowed repositories, events, job IDs, target sets, runner labels and hosted mappings outside PR control | Unknown or untrusted inputs stay hosted |
+| Hosted selector | Inspect readiness with a bounded deadline, then plan a single batch without checking out PR code | Missing, busy, stale or unreadable capacity uses hosted targets in automatic mode |
+| Workflow | Expand independent jobs or an explicit matrix, respect dependencies, aggregate all required results | A failed test remains a failure. Never silently drop an expected job |
+| Local agent | Own the shared physical slot, runner lifecycle, guest readiness and safe shutdown across repositories | Stop accepting new work while draining or recovering |
+| CLI and desktop | Show the same state, reasons, active job and estimated wait | Surface stale data and keep local controls available |
+
+A label routes work to a matching runner. It does not reserve that runner. Two concurrent runs can observe the same free slot. The agent must enforce local admission before advertising capacity. The first integration must exercise this race. An assignment that has already queued will not automatically transfer to GitHub-hosted. Provide an explicit hosted rerun after cancellation and verify the earlier attempt has stopped. Never race a second copy of a side-effecting job.
+
+## Planned execution environments
+
+Treat Windows x64 and its WSL2 Linux x64 distribution as alternatives on one machine. Treat macOS arm64 and a Linux arm64 VM similarly. Require an independent runner inside each guest, dedicated storage and a readiness check. Do not assume an x64 binary runs on arm64 or that a VM makes untrusted code safe.
+
+## Evidence for a change
+
+Compare the same checks on matched revisions. Track time from workflow creation to the last required result, queue time, setup time, cache state, retries and hosted minutes. Exercise partial outage, complete outage, a machine sleeping after selection and two simultaneous PRs. Roll back to a hosted-only policy if checks disappear, overlap on one slot or stop completing.
+
+See GitHub's [runner routing rules](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) and [secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use).

@@ -1,0 +1,9 @@
+# Security
+
+The current prototype is an offline placement library. It needs no tokens. The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
+
+Keep public and untrusted workflows off personal machines. Restrict any future local pilot to trusted contributors and workflows in a dedicated private repository. Repository visibility alone does not establish trust. Never run pull request code in a privileged selector or expose management credentials to build steps.
+
+## Reporting a problem
+
+Please do not post sensitive details, credentials or exploitable examples in public issues. If **Report a vulnerability** is available under the repository's Security tab, use it. Otherwise, request a private contact channel in an issue without describing the vulnerability. Revoke any exposed credentials at their source.

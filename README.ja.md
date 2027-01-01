@@ -1,0 +1,35 @@
+# RunnerLanes
+
+[English](README.md) · [設計](docs/architecture.md) · [開発への参加](CONTRIBUTING.md) · [CI](https://github.com/dolquis/RunnerLanes/actions/workflows/ci.yml)
+
+1件のプルリクエストで走る独立した検査を、手元の複数のPCに振り分けるためのツールです。空きが足りないジョブには、あらかじめ指定したGitHub-hostedランナーを使う設計です。
+
+**現在は試作段階です。** Rustの配分ライブラリと、架空の3台で動きを確認できるサンプルがあります。通信も認証情報も不要です。実機へのランナー登録、GitHubへのジョブ投入、ワークフロー変更は行いません。
+
+## 1件のPRを試す
+
+安定版のRustとCargoを用意し、リポジトリのルートで実行します。
+
+```sh
+cargo run --locked --offline --example one_pr
+cargo test --locked --offline --workspace --all-targets
+```
+
+| ジョブ | 配分先 | 理由 |
+| --- | --- | --- |
+| macOS arm64 | mini | Linux VMも使えるMacを空ける |
+| Linux arm64 | laptop | このVMに対応する唯一のPC |
+| Windows x64 | tower | Windows側で1枠を使用 |
+| Linux x64 | Hosted | 同じPCのWSL2はWindowsと処理枠を共有 |
+
+[サンプル](crates/planner/examples/one_pr.rs)からminiを外すと、1台減ったときの挙動を確認できます。ジョブの入力順を優先し、割り当て済みのジョブも移し替えて、同時に手元のPCに載る件数を最大化します。実行時間の予測や予約は今後の開発項目です。
+
+## 開発予定
+
+1. 各ジョブを投入する前に、OSとCPUに合う空き枠か、設定済みのHostedを選ぶ。必須チェックの成否を維持する。
+2. Windows x64、Apple Silicon Mac、WSL2、Linux VMを管理し、同じ物理PCの負荷をまとめて制限する。
+3. CLI、Windows通知領域、Macのメニューバーから稼働状況を確認し、新規受付の停止や実行中ジョブの完了後停止を行う。最後の必須チェックまでの時間を計測する。
+
+GitHub Actionsがジョブを実行します。並列化する検査を、利用側のワークフローで独立したジョブやテスト分割として定義します。1ジョブ内の手順の自動分割や実行中の移送は行いません。
+
+この公開リポジトリのCIはGitHub-hosted専用です。公開PRから個人のPCを利用できる設定は避けてください。[セキュリティ方針](SECURITY.md)と[Apache-2.0ライセンス](LICENSE)を参照してください。

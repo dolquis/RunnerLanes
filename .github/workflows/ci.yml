@@ -1,0 +1,33 @@
+name: Hosted checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  planner:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check workspace
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Test routing invariants
+        run: cargo test --workspace --all-targets --locked --offline
+      - name: Simulate one pull request
+        run: cargo run --locked --offline --example one_pr

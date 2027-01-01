@@ -1,0 +1,26 @@
+name: Routing example
+description: Report an unexpected placement using synthetic inputs
+title: "[Routing] "
+body:
+  - type: markdown
+    attributes:
+      value: Use invented names only. Omit logs, tokens and private repository information.
+  - type: textarea
+    id: inputs
+    attributes:
+      label: Ordered jobs and available hosts
+      description: Include the OS and architecture of each target and which guests share a physical host.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected routes
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual routes and revision tested
+    validations:
+      required: true
