@@ -14,7 +14,7 @@ pub enum Target {
     LinuxArm64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Host<'a> {
     pub id: &'a str,
     pub available: &'a [Target],
@@ -111,10 +111,7 @@ mod tests {
 
     #[test]
     fn flexible_mac_is_kept_for_the_only_compatible_vm() {
-        let hosts = [
-            host("a", &[MacArm64, LinuxArm64]),
-            host("b", &[MacArm64]),
-        ];
+        let hosts = [host("a", &[MacArm64, LinuxArm64]), host("b", &[MacArm64])];
         let routes = plan(&[MacArm64, LinuxArm64], Inventory::Trusted(&hosts));
         assert_eq!(routes, [Local("b"), Local("a")]);
     }
