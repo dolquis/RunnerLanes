@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/check_agent_tools.py\" --hook",
+            "commandWindows": "py -3 -c \"import runpy,subprocess,sys; root=subprocess.check_output(['git','rev-parse','--show-toplevel'],encoding='utf-8').strip(); sys.argv=['check_agent_tools.py','--hook']; runpy.run_path(root+'/scripts/check_agent_tools.py',run_name='__main__')\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "^(apply_patch|Edit|Write|Bash)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/post-edit-docs-lint.py\"",
+            "commandWindows": "py -3 -c \"import runpy,subprocess,sys; root=subprocess.check_output(['git','rev-parse','--show-toplevel'],encoding='utf-8').strip(); runpy.run_path(root+'/.codex/hooks/post-edit-docs-lint.py',run_name='__main__')\"",
+            "timeout": 90
+          }
+        ]
+      }
+    ]
+  }
+}

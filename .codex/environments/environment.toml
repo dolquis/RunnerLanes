@@ -1,0 +1,20 @@
+version = 1
+name = "RunnerLanes"
+
+[setup]
+script = "python3 -B scripts/worktree_setup.py setup"
+
+[[actions]]
+name = "Clippy"
+icon = "test"
+command = "python3 -B scripts/worktree_setup.py clippy"
+
+[[actions]]
+name = "Test"
+icon = "test"
+command = "python3 -B scripts/worktree_setup.py test"
+
+[[actions]]
+name = "Run example"
+icon = "run"
+command = "python3 -B scripts/worktree_setup.py example"

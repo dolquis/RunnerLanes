@@ -1,0 +1,18 @@
+# The project check enforces each Claude tool allowlist and denylist.
+# Only the two local check runners may use a shell.
+[agents.ci-verifier]
+write_boundary = "build-write"
+
+[agents.diff-auditor]
+
+[agents.quality-gate-runner]
+write_boundary = "build-write"
+
+[agents.rust-implementer]
+
+[agents.security-reviewer]
+
+[agents.spec-auditor]
+
+[skills]
+prefixes = ["review-runnerlanes-"]

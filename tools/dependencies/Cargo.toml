@@ -1,0 +1,22 @@
+# Independent dev workspace. Keep the planner's offline dependency graph unchanged.
+[workspace]
+resolver = "2"
+
+[package]
+name = "runnerlanes-dev-checks"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+runnerlanes-planner = { path = "../../crates/planner" }
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+tray-icon = { version = "0.24", default-features = false }
