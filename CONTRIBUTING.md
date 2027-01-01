@@ -12,4 +12,8 @@ cargo run --locked --offline --example one_pr
 
 Add a regression test for changes to routing. Describe what happens with no eligible hosts and with native and guest runners on the same physical machine. Keep the planner deterministic and independent of network or OS APIs.
 
+The [placement tests](crates/planner/tests/placement_oracle.rs) compare the planner with exhaustive search. The [simulation tests](tools/dependencies/tests/simulation.rs) exercise a test-only runner model and mock API in a separate workspace. See [dependency preparation](docs/development-tools.ja.md) before running those tests offline.
+
+For concurrent changes, agree on [path ownership and integration order](docs/parallel-development.md). Review [proposed interfaces](docs/control-plane.md) before starting an adapter.
+
 Please discuss new dependencies and integrations first. Keep examples synthetic, CI hosted-only and both README files consistent. See [security](SECURITY.md) for sensitive reports.

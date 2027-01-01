@@ -1,6 +1,6 @@
 # RunnerLanes
 
-[日本語](README.ja.md) · [Design](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Hosted checks](https://github.com/dolquis/RunnerLanes/actions/workflows/ci.yml)
+[日本語](README.ja.md) · [Design](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Development tools (日本語)](docs/development-tools.ja.md) · [Hosted checks](https://github.com/dolquis/RunnerLanes/actions/workflows/ci.yml)
 
 **Run independent checks from one pull request across your spare computers.** RunnerLanes is an early experiment in planning GitHub Actions jobs across Windows, macOS and Linux guests, with GitHub-hosted capacity for the jobs that do not fit.
 
@@ -23,6 +23,8 @@ cargo test --locked --offline --workspace --all-targets
 | Linux x64 | Hosted | WSL2 would need the same slot as Windows |
 
 Try removing the mini from [the example](crates/planner/examples/one_pr.rs). The library considers jobs in input order and can move earlier placements to fit more jobs. It maximizes the number placed locally for this batch. It has no duration estimates or live reservations.
+
+[Synthetic tests](tools/dependencies/tests/simulation.rs) model API failures and competing requests for one slot. See [parallel development](docs/parallel-development.md) to rehearse concurrent builds.
 
 ## Direction
 

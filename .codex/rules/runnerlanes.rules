@@ -1,0 +1,41 @@
+# Match common direct pushes to main. Other push forms need review.
+prefix_rule(
+    pattern = ["git", "push", "origin", ["main", "HEAD:main", "HEAD:refs/heads/main", "main:main", "+main"]],
+    decision = "forbidden",
+    justification = "Use a topic branch and a pull request for main.",
+    match = ["git push origin main", "git push origin HEAD:main"],
+    not_match = ["git push origin feature"],
+)
+
+prefix_rule(
+    pattern = ["git", "push", ["-u", "--set-upstream"], "origin", ["main", "HEAD:main", "HEAD:refs/heads/main"]],
+    decision = "forbidden",
+    justification = "Do not push directly to main.",
+    match = ["git push -u origin main"],
+)
+
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "prompt",
+    justification = "Check authorization and the destination branch before publishing.",
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", "merge"],
+    decision = "prompt",
+    justification = "Confirm merge authorization separately from publication.",
+)
+
+# Keep publishing and review transitions separate. These are prefix checks.
+prefix_rule(
+    pattern = ["git", "push", ["--force", "-f", "--force-with-lease"]],
+    decision = "forbidden",
+    justification = "Do not rewrite published history.",
+    match = ["git push --force origin topic", "git push -f origin topic"],
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", ["create", "edit", "ready"]],
+    decision = "prompt",
+    justification = "Check authorization before creating or updating a pull request.",
+)

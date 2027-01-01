@@ -17,3 +17,15 @@ _work/
 _diag/
 .DS_Store
 Thumbs.db
+
+# Local agent state and machine-specific overrides
+/.codegraph/
+/.serena/
+/.context-mode/
+/.ctx/
+/.worktrees/
+/.claude/settings.local.json
+/.claude/worktrees/
+/CLAUDE.local.md
+/AGENTS.override.md
+__pycache__/

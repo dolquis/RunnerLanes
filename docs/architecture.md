@@ -13,6 +13,8 @@ The [planner](../crates/planner/src/lib.rs) takes an ordered list of targets and
 
 ## Planned integration
 
+The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline.
+
 | Layer | Responsibility | Failure behavior |
 | --- | --- | --- |
 | Trusted policy | Define allowed repositories, events, job IDs, target sets, runner labels and hosted mappings outside PR control | Unknown or untrusted inputs stay hosted |

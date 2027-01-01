@@ -1,0 +1,13 @@
+# RunnerLanes documentation
+
+| For | Start here |
+| --- | --- |
+| Placement rules and proposed integrations | [Architecture](architecture.md) |
+| Proposed CLI, host service, authorization and recovery | [Control plane](control-plane.md) |
+| Rationale and trade-offs | [Architecture decisions](decisions.md) |
+| Task ownership and concurrent builds | [Parallel development](parallel-development.md) |
+| Tool and dependency selection | [開発ツールと依存の選び方](development-tools.ja.md) |
+| Offline checks and contribution policy | [Contributing](../CONTRIBUTING.md) |
+| Public CI and private reports | [Security](../SECURITY.md) |
+| Local agent setup and validation | [Agent tooling](agent-tooling.md) |
+| Editing documentation | [Documentation rules](AGENTS.md) |
