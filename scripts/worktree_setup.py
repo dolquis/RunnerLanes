@@ -32,6 +32,7 @@ def checkout():
         ".context-mode",
         "target",
         "tools/dependencies/target",
+        "services/github/target",
     ):
         path = root / directory
         if path.resolve() != path or path.is_symlink():
@@ -71,7 +72,11 @@ def local_file(path):
 
 
 def cargo_dirs(root, env):
-    for name in ("Cargo.toml", "tools/dependencies/Cargo.toml"):
+    for name in (
+        "Cargo.toml",
+        "tools/dependencies/Cargo.toml",
+        "services/github/Cargo.toml",
+    ):
         manifest = root / name
         if not manifest.is_file():
             continue
