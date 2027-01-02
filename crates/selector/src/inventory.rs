@@ -105,6 +105,7 @@ impl<'r> Reply<'r> {
 pub(crate) struct Sighting {
     /// Any registration that carries the purpose label, online or not.
     pub registered: bool,
+    online: bool,
     /// Online with the expected target and the acceptance label.
     pub accepting: bool,
     pub busy: bool,
@@ -117,7 +118,8 @@ pub(crate) struct Listing {
     total: Option<usize>,
     seen: BTreeSet<u64>,
     pub sightings: Vec<Sighting>,
-    /// Two online registrations claim one binding, or one claims two.
+    /// Two online registrations claim one binding, or one claims two. Closed
+    /// registrations count, because their listeners are still running.
     pub ambiguous: bool,
     oldest: Duration,
     updated: Duration,
@@ -202,10 +204,14 @@ impl Listing {
             let sighting = &mut self.sightings[index];
             sighting.registered = true;
             sighting.busy |= runner.busy;
-            if online && target.is_some() && carries(binding.acceptance) {
-                self.ambiguous |= sighting.accepting || claimed;
-                sighting.accepting = true;
+            if online {
+                self.ambiguous |= sighting.online;
+                sighting.online = true;
+            }
+            if online && target.is_some() {
+                self.ambiguous |= claimed;
                 claimed = true;
+                sighting.accepting |= carries(binding.acceptance);
             }
         }
         Ok(())

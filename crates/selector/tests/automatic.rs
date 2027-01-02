@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use runnerlanes_guard::trust::Request;
 use runnerlanes_planner::{Check, CheckRoute, Target::*};
 use runnerlanes_selector::*;
 use std::time::Duration;
@@ -10,10 +11,82 @@ use std::time::Duration;
 const PAIR: &[Check] = &[WINDOWS, LINUX];
 
 #[test]
-fn refused_and_hosted_only_requests_never_ask_for_a_listing() {
+fn refused_and_hosted_only_requests_never_reach_the_credential() {
     let setup = setup(PAIR);
-    for code in ["not_private", "foreign_head", "automation", "unknown_actor"] {
-        let outcome = run(&setup, Mode::Auto, Access::Refused(code), &[]);
+    let base = AUTO;
+    for (request, code) in [
+        (
+            Request {
+                visibility: Some("public"),
+                ..base
+            },
+            "not_private",
+        ),
+        (
+            Request {
+                visibility: Some("internal"),
+                ..base
+            },
+            "not_private",
+        ),
+        (
+            Request {
+                visibility: None,
+                ..base
+            },
+            "not_private",
+        ),
+        (
+            Request {
+                head_repository: Some(9),
+                ..base
+            },
+            "foreign_head",
+        ),
+        (
+            Request {
+                head_repository: None,
+                ..base
+            },
+            "foreign_head",
+        ),
+        (
+            Request {
+                author: Some("Bot"),
+                ..base
+            },
+            "automation",
+        ),
+        (
+            Request {
+                triggering_actor: None,
+                ..base
+            },
+            "unknown_actor",
+        ),
+        (
+            Request {
+                repository: Some(9),
+                ..base
+            },
+            "repository_not_allowed",
+        ),
+        (
+            Request {
+                event: "schedule",
+                ..base
+            },
+            "event_not_allowed",
+        ),
+        (
+            Request {
+                api_origin: "https://other.test",
+                ..base
+            },
+            "endpoint_not_allowed",
+        ),
+    ] {
+        let outcome = run(&setup, request, &[]);
         assert_eq!(
             show(&outcome),
             [
@@ -21,13 +94,28 @@ fn refused_and_hosted_only_requests_never_ask_for_a_listing() {
                 format!("linux=hosted-linux:{code}"),
             ]
         );
-        assert!(outcome.did.is_empty());
-        let outcome = run(&setup, Mode::LocalOnly, Access::Refused(code), &[]);
-        assert_eq!(outcome.result, Err(Failure::Refused(code)));
-        assert!(outcome.did.is_empty());
-    }
-    for access in [ADMITTED, Access::Refused("not_private")] {
-        let outcome = run(&setup, Mode::HostedOnly, access, &[]);
+        assert_eq!((outcome.did.len(), outcome.credential_reads), (0, 0));
+
+        // Local-only mode cannot override the refusal.
+        let outcome = run(
+            &setup,
+            Request {
+                mode: "local_only",
+                ..request
+            },
+            &[],
+        );
+        assert_eq!(outcome.result.unwrap_err().to_string(), code);
+        assert_eq!((outcome.did.len(), outcome.credential_reads), (0, 0));
+
+        let outcome = run(
+            &setup,
+            Request {
+                mode: "hosted_only",
+                ..request
+            },
+            &[],
+        );
         assert_eq!(
             show(&outcome),
             [
@@ -35,26 +123,52 @@ fn refused_and_hosted_only_requests_never_ask_for_a_listing() {
                 "linux=hosted-linux:hosted_only"
             ]
         );
-        assert!(outcome.did.is_empty());
+        assert_eq!((outcome.did.len(), outcome.credential_reads), (0, 0));
+
+        let outcome = run(
+            &setup,
+            Request {
+                mode: "fast",
+                ..request
+            },
+            &[],
+        );
+        assert_eq!(outcome.result, Err(Failure::UnknownMode));
     }
+    let outcome = run(
+        &setup,
+        Request {
+            mode: "hosted_only",
+            ..base
+        },
+        &[],
+    );
+    assert_eq!(outcome.credential_reads, 0);
+    let chosen = Reason::Placement(runnerlanes_planner::Reason::HostedOnly);
+    assert!(outcome.result.unwrap().iter().all(|c| c.reason == chosen));
+    let all = page(&[pc_windows(), pc_linux(), box_windows()]);
+    assert_eq!(listed(&setup, base, &[all]).credential_reads, 1);
 }
 
 #[test]
 fn unknown_modes_fail() {
-    assert_eq!(Mode::parse("auto"), Ok(Mode::Auto));
-    assert_eq!(Mode::parse("hosted_only"), Ok(Mode::HostedOnly));
-    assert_eq!(Mode::parse("local_only"), Ok(Mode::LocalOnly));
-    for name in ["", "Auto", " auto", "hosted", "local-only"] {
-        assert_eq!(Mode::parse(name), Err(Failure::UnknownMode), "{name:?}");
+    for mode in ["", "Auto", " auto", "hosted", "local-only"] {
+        let outcome = run(&setup(PAIR), Request { mode, ..AUTO }, &[]);
+        assert_eq!(outcome.result, Err(Failure::UnknownMode), "{mode:?}");
+        assert_eq!(outcome.credential_reads, 0);
     }
 }
 
 #[test]
 fn a_listing_that_cannot_help_is_skipped() {
-    let fixed = run(&setup(&[FIXED]), Mode::Auto, ADMITTED, &[]);
+    let fixed = run(&setup(&[FIXED]), AUTO, &[]);
     assert_eq!(show(&fixed), ["fixed=hosted-linux:no_candidate"]);
-    let other = Access::Admitted { repository: 8 };
-    let outcome = run(&setup(PAIR), Mode::Auto, other, &[]);
+    let other = |request| Request {
+        repository: Some(8),
+        head_repository: Some(8),
+        ..request
+    };
+    let outcome = run(&setup(PAIR), other(AUTO), &[]);
     assert_eq!(
         show(&outcome),
         [
@@ -68,14 +182,14 @@ fn a_listing_that_cannot_help_is_skipped() {
 fn another_free_machine_is_used_before_hosted() {
     let setup = setup(PAIR);
     let all = [pc_windows(), pc_linux(), box_windows()];
-    let outcome = admitted(&setup, Mode::Auto, &[page(&all)]);
+    let outcome = listed(&setup, AUTO, &[page(&all)]);
     assert_eq!(
         show(&outcome),
         ["windows=box-windows:assigned", "linux=pc-linux:assigned"]
     );
-    let outcome = admitted(
+    let outcome = listed(
         &setup,
-        Mode::Auto,
+        AUTO,
         &[page(&[pc_windows(), pc_linux(), busy(box_windows())])],
     );
     assert_eq!(
@@ -103,15 +217,9 @@ fn each_fact_about_a_runner_is_required() {
     };
     let label = |name, read_only| Label { name, read_only };
 
-    assert_eq!(
-        show(&admitted(&setup, Mode::Auto, &[page(&[good])])),
-        accepted
-    );
+    assert_eq!(show(&listed(&setup, AUTO, &[page(&[good])])), accepted);
     let upper = relabel("pc-wsl", label("PC-WSL", false));
-    assert_eq!(
-        show(&admitted(&setup, Mode::Auto, &[page(&[upper])])),
-        accepted
-    );
+    assert_eq!(show(&listed(&setup, AUTO, &[page(&[upper])])), accepted);
 
     for (case, runner) in [
         ("offline", offline(good)),
@@ -137,7 +245,7 @@ fn each_fact_about_a_runner_is_required() {
         ("both archs", relabel("self-hosted", label("ARM64", true))),
     ] {
         // Repeat the listing, because a missing registration is looked up again.
-        let outcome = admitted(&setup, Mode::Auto, &[page(&[runner])]);
+        let outcome = listed(&setup, AUTO, &[page(&[runner])]);
         assert_eq!(show(&outcome), refused, "{case}");
     }
 }
@@ -154,7 +262,7 @@ fn a_busy_sibling_takes_the_machine_even_if_it_is_closed_or_offline() {
             ..pc_linux()
         }),
     ] {
-        let outcome = admitted(&setup, Mode::Auto, &[page(&[pc_windows(), sibling])]);
+        let outcome = listed(&setup, AUTO, &[page(&[pc_windows(), sibling])]);
         assert_eq!(show(&outcome)[0], "windows=hosted-windows:not_accepting");
     }
 }
@@ -168,7 +276,7 @@ fn leftover_registrations_are_ignored_but_two_live_ones_are_ambiguous() {
     };
     let others = [pc_windows(), box_windows(), pc_linux()];
     let leftover = [&others[..], &[offline(twin)]].concat();
-    let outcome = admitted(&setup, Mode::Auto, &[page(&leftover)]);
+    let outcome = listed(&setup, AUTO, &[page(&leftover)]);
     assert_eq!(show(&outcome)[0], "windows=box-windows:assigned");
 
     let mut labels = pc_windows().labels.to_vec();
@@ -180,8 +288,17 @@ fn leftover_registrations_are_ignored_but_two_live_ones_are_ambiguous() {
         labels: Vec::leak(labels),
         ..pc_windows()
     };
-    for runners in [[&others[..], &[twin]].concat(), vec![two_names, pc_linux()]] {
-        let outcome = admitted(&setup, Mode::Auto, &[page(&runners)]);
+    let unknown = Runner {
+        os: "unknown",
+        ..twin
+    };
+    for runners in [
+        [&others[..], &[twin]].concat(),
+        [&others[..], &[closed(twin)]].concat(),
+        [&others[..], &[unknown]].concat(),
+        vec![two_names, pc_linux()],
+    ] {
+        let outcome = listed(&setup, AUTO, &[page(&runners)]);
         assert_eq!(
             show(&outcome),
             [
@@ -189,7 +306,7 @@ fn leftover_registrations_are_ignored_but_two_live_ones_are_ambiguous() {
                 "linux=hosted-linux:ambiguous_inventory"
             ]
         );
-        let outcome = admitted(&setup, Mode::LocalOnly, &[page(&runners)]);
+        let outcome = listed(&setup, LOCAL_ONLY, &[page(&runners)]);
         assert_eq!(outcome.result, Err(Failure::AmbiguousInventory));
     }
 }
@@ -235,14 +352,14 @@ fn an_unreadable_listing_is_not_retried() {
         (part(2, &[pc_linux(), pc_linux()]), "incomplete"),
         (part(301, &[pc_linux()]), "incomplete"),
     ] {
-        let outcome = admitted(&setup, Mode::Auto, &[reply]);
+        let outcome = listed(&setup, AUTO, &[reply]);
         assert_eq!(show(&outcome), [format!("linux=hosted-linux:{code}")]);
         assert_eq!(outcome.did, [Did::Fetched(1)], "{code}");
-        let outcome = admitted(&setup, Mode::LocalOnly, &[reply]);
+        let outcome = listed(&setup, LOCAL_ONLY, &[reply]);
         assert_eq!(outcome.result.unwrap_err().to_string(), code);
         assert_eq!(outcome.did, [Did::Fetched(1)], "{code}");
     }
-    let outcome = admitted(&setup, Mode::Auto, &[aged(Some(MAX_AGE))]);
+    let outcome = listed(&setup, AUTO, &[aged(Some(MAX_AGE))]);
     assert_eq!(show(&outcome), ["linux=pc-linux:assigned"]);
 }
 
@@ -259,7 +376,7 @@ fn strangers(first: u64, count: usize) -> Vec<Runner<'static>> {
 fn every_page_is_needed_and_must_agree() {
     let setup = setup(&[LINUX]);
     let first = part(101, &strangers(1000, 100));
-    let outcome = admitted(&setup, Mode::Auto, &[first, part(101, &[pc_linux()])]);
+    let outcome = listed(&setup, AUTO, &[first, part(101, &[pc_linux()])]);
     assert_eq!(show(&outcome), ["linux=pc-linux:assigned"]);
     assert_eq!(outcome.did, [Did::Fetched(1), Did::Fetched(2)]);
 
@@ -276,7 +393,7 @@ fn every_page_is_needed_and_must_agree() {
         (Reply::TimedOut, "timed_out"),
         (Reply::Disconnected, "unavailable"),
     ] {
-        let outcome = admitted(&setup, Mode::Auto, &[first, second]);
+        let outcome = listed(&setup, AUTO, &[first, second]);
         assert_eq!(show(&outcome), [format!("linux=hosted-linux:{code}")]);
         assert_eq!(outcome.did, [Did::Fetched(1), Did::Fetched(2)]);
     }
@@ -285,7 +402,7 @@ fn every_page_is_needed_and_must_agree() {
     for total in [50, 301] {
         let mut full = strangers(1000, 99);
         full.push(pc_linux());
-        let outcome = admitted(&setup, Mode::Auto, &[part(total, &full)]);
+        let outcome = listed(&setup, AUTO, &[part(total, &full)]);
         assert_eq!(show(&outcome), ["linux=hosted-linux:incomplete"]);
         assert_eq!(outcome.did, [Did::Fetched(1)]);
     }
@@ -293,11 +410,33 @@ fn every_page_is_needed_and_must_agree() {
     let full: Vec<_> = [1000, 2000, 3000]
         .map(|first| part(300, &strangers(first, 100)))
         .into();
-    let outcome = admitted(&setup, Mode::Auto, &[full, vec![part(300, &[])]].concat());
+    let outcome = listed(&setup, AUTO, &[full, vec![part(300, &[])]].concat());
     // The runner is missing, so the complete listing is followed by a repeat.
     let pages = [Did::Fetched(1), Did::Fetched(2), Did::Fetched(3)];
     assert_eq!(outcome.did[..3], pages);
     assert_eq!(show(&outcome), ["linux=hosted-linux:not_accepting"]);
+}
+
+#[test]
+fn a_listing_ages_while_later_pages_arrive() {
+    let setup = setup(&[LINUX]);
+    let dated = |age, runners: Vec<Runner<'static>>| {
+        Reply::Page(Page {
+            age,
+            total_count: 101,
+            runners: Vec::leak(runners),
+        })
+    };
+    let last = |age| (ms(1500), dated(age, vec![pc_linux()]));
+    for (first, second, expected) in [
+        (3500, Some(ms(0)), "linux=pc-linux:assigned"),
+        (3501, Some(ms(0)), "linux=hosted-linux:stale"),
+        (0, None, "linux=hosted-linux:stale"),
+    ] {
+        let first = dated(Some(ms(first)), strangers(1000, 100));
+        let outcome = run(&setup, AUTO, &[(ms(100), first), last(second)]);
+        assert_eq!(show(&outcome), [expected]);
+    }
 }
 
 #[test]
@@ -307,23 +446,23 @@ fn only_a_missing_registration_that_would_add_a_local_check_is_awaited() {
     let wait = Did::Waited(RELIST_INTERVAL);
     let fetch = Did::Fetched(1);
 
-    let outcome = admitted(&setup, Mode::Auto, &[none, back]);
+    let outcome = listed(&setup, AUTO, &[none, back]);
     assert_eq!(show(&outcome), ["linux=pc-linux:assigned"]);
     assert_eq!(outcome.did, [fetch, wait, fetch]);
-    let outcome = admitted(&setup, Mode::Auto, &[none]);
+    let outcome = listed(&setup, AUTO, &[none]);
     assert_eq!(show(&outcome), ["linux=hosted-linux:not_accepting"]);
     assert_eq!(outcome.did, [fetch, wait, fetch, wait, fetch]);
 
     for present in [busy(pc_linux()), offline(pc_linux()), closed(pc_linux())] {
-        let outcome = admitted(&setup, Mode::Auto, &[page(&[present])]);
+        let outcome = listed(&setup, AUTO, &[page(&[present])]);
         assert_eq!(outcome.did, [fetch]);
     }
     // The machine is in use, so its missing guest cannot start either.
-    let outcome = admitted(&setup, Mode::Auto, &[page(&[busy(pc_windows())])]);
+    let outcome = listed(&setup, AUTO, &[page(&[busy(pc_windows())])]);
     assert_eq!(outcome.did, [fetch]);
     // The check already has a slot, so the other machine would add nothing.
     let windows = common::setup(&[WINDOWS]);
-    let outcome = admitted(&windows, Mode::Auto, &[page(&[box_windows()])]);
+    let outcome = listed(&windows, AUTO, &[page(&[box_windows()])]);
     assert_eq!(outcome.did, [fetch]);
 }
 
@@ -340,7 +479,7 @@ fn a_failed_repeat_keeps_the_fresh_listing_before_it() {
         Reply::TimedOut,
         part(2, &[pc_windows()]),
     ] {
-        let outcome = admitted(&setup, Mode::Auto, &[first, second]);
+        let outcome = listed(&setup, AUTO, &[first, second]);
         assert_eq!(show(&outcome), kept);
     }
     // By the time the repeat fails, the first listing is older than the limit.
@@ -349,7 +488,7 @@ fn a_failed_repeat_keeps_the_fresh_listing_before_it() {
         total_count: 1,
         runners: Vec::leak(vec![pc_linux()]),
     });
-    let outcome = admitted(&setup, Mode::Auto, &[old, status(429, false)]);
+    let outcome = listed(&setup, AUTO, &[old, status(429, false)]);
     assert_eq!(
         show(&outcome),
         [
@@ -368,7 +507,7 @@ fn a_batch_ends_within_its_budget_however_slow_the_replies_are() {
             vec![(ms(time), page(&[]))],
             vec![(ms(time), first), (ms(time), part(101, &[pc_linux()]))],
         ] {
-            let outcome = run(&setup, Mode::Auto, ADMITTED, &script);
+            let outcome = run(&setup, AUTO, &script);
             assert!(outcome.elapsed <= AUTO_BUDGET, "{time}: {outcome:?}");
             assert!(outcome.result.is_ok());
         }
@@ -377,8 +516,13 @@ fn a_batch_ends_within_its_budget_however_slow_the_replies_are() {
 
 #[test]
 fn time_spent_before_the_listing_counts() {
+    let trusted = trusted();
     let setup = setup(&[LINUX]);
-    let Progress::Fetch(fetch) = start(&setup, Mode::Auto, ADMITTED, ms(3500)) else {
+    let Progress::Fetch(fetch) = start(&setup, &trusted, &AUTO, ms(0)) else {
+        panic!("expected a request");
+    };
+    assert_eq!(fetch.timeout(), ms(2000));
+    let Progress::Fetch(fetch) = start(&setup, &trusted, &AUTO, ms(3500)) else {
         panic!("expected a request");
     };
     assert_eq!(fetch.timeout(), ms(500));
@@ -387,7 +531,7 @@ fn time_spent_before_the_listing_counts() {
         panic!("expected a result");
     };
     assert_eq!(choices[0].reason, Reason::Unreadable(Unreadable::TimedOut));
-    let late = start(&setup, Mode::Auto, ADMITTED, AUTO_BUDGET);
+    let late = start(&setup, &trusted, &AUTO, AUTO_BUDGET);
     assert!(matches!(late, Progress::Done(Ok(_))));
 }
 
@@ -399,8 +543,8 @@ fn more_checks_do_not_add_requests_or_time() {
     let many: Vec<Check> = ids.iter().map(|&id| Check { id, ..LINUX }).collect();
     let (one, many) = (setup(&[LINUX]), setup(Vec::leak(many)));
     for reply in [page(&[]), page(&[pc_linux()]), Reply::Disconnected] {
-        let one = admitted(&one, Mode::Auto, &[reply]);
-        let many = admitted(&many, Mode::Auto, &[reply]);
+        let one = listed(&one, AUTO, &[reply]);
+        let many = listed(&many, AUTO, &[reply]);
         assert_eq!((one.did, one.elapsed), (many.did, many.elapsed));
         assert_eq!(many.result.unwrap().len(), 40);
     }
@@ -430,7 +574,7 @@ fn output_holds_only_policy_ids_and_fixed_codes() {
             ..marked
         }],
     ] {
-        let outcome = admitted(&setup, Mode::Auto, &[page(&runners)]);
+        let outcome = listed(&setup, AUTO, &[page(&runners)]);
         for choice in outcome.result.unwrap() {
             let (CheckRoute::Local(id) | CheckRoute::Hosted(id)) = choice.route;
             assert!(known.contains(&id));
@@ -455,7 +599,7 @@ fn a_purpose_may_repeat_for_another_target_or_repository() {
     let setup = Setup::new(policy(&[WINDOWS]), bindings, DEFAULT_LOCAL_WAIT).unwrap();
     let windows = runner(1, "Windows", "X64", "ci");
     let linux = runner(2, "Linux", "X64", "ci");
-    let outcome = admitted(&setup, Mode::Auto, &[page(&[windows, linux])]);
+    let outcome = listed(&setup, AUTO, &[page(&[windows, linux])]);
     assert_eq!(show(&outcome), ["windows=pc-windows:assigned"]);
 }
 

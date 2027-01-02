@@ -1,14 +1,54 @@
 //! Synthetic policy, runners and a clock that advances only by script.
 #![allow(dead_code)]
 
+use runnerlanes_guard::secrecy::Secret;
+use runnerlanes_guard::trust::{self, Admitted, AllowedRepository, Request, Vault};
 use runnerlanes_planner::{Check, CheckRoute, Environment, Policy, Target, Target::*};
 use runnerlanes_selector::*;
+use std::cell::Cell;
 use std::time::Duration;
 
 pub const REPOSITORY: u64 = 7;
-pub const ADMITTED: Access = Access::Admitted {
-    repository: REPOSITORY,
+
+/// A request that the guard admits. Tests change one fact at a time.
+pub const AUTO: Request = Request {
+    mode: "auto",
+    api_origin: "https://api.example.test",
+    event: "pull_request",
+    repository: Some(REPOSITORY),
+    visibility: Some("private"),
+    head_repository: Some(REPOSITORY),
+    author: Some("User"),
+    actor: Some("User"),
+    triggering_actor: Some("User"),
 };
+pub const LOCAL_ONLY: Request = Request {
+    mode: "local_only",
+    ..AUTO
+};
+
+/// Two repositories are allowed, but the bindings belong to the first.
+pub fn trusted() -> trust::Policy {
+    let allow = |id| AllowedRepository {
+        id,
+        trust_domain: format!("domain-{id}"),
+    };
+    trust::Policy::new(AUTO.api_origin, vec![allow(REPOSITORY), allow(8)]).unwrap()
+}
+
+/// Counts how often the synthetic credential is read.
+#[derive(Default)]
+struct CountingVault(Cell<usize>);
+
+impl Vault for CountingVault {
+    type Error = ();
+
+    fn read(&self, admitted: &Admitted<'_>) -> Result<Secret, ()> {
+        assert_eq!(admitted.api_origin(), AUTO.api_origin);
+        self.0.set(self.0.get() + 1);
+        Ok(Secret::new("x".repeat(Secret::MIN_LEN)).unwrap())
+    }
+}
 
 pub const fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
@@ -172,6 +212,7 @@ pub struct Outcome {
     pub result: Result<Vec<Choice<'static>>, Failure>,
     pub did: Vec<Did>,
     pub elapsed: Duration,
+    pub credential_reads: usize,
 }
 
 /// Run a batch. Each script entry is the time one request takes and its reply.
@@ -179,18 +220,20 @@ pub struct Outcome {
 /// ends there.
 pub fn run(
     setup: &Setup<'static>,
-    mode: Mode,
-    access: Access,
+    request: Request,
     script: &[(Duration, Reply<'static>)],
 ) -> Outcome {
     let mut elapsed = Duration::ZERO;
     let mut did = Vec::new();
     let mut script = script.iter().copied().peekable();
-    let mut progress = start(setup, mode, access, elapsed);
+    let vault = CountingVault::default();
+    let trusted = trusted();
+    let mut progress = start(setup, &trusted, &request, elapsed);
     loop {
         progress = match progress {
             Progress::Fetch(fetch) => {
                 did.push(Did::Fetched(fetch.page()));
+                vault.read(fetch.admitted()).unwrap();
                 let entry = script.next().expect("an unexpected request");
                 if script.peek().is_none() {
                     script = Vec::leak(vec![entry]).iter().copied().peekable();
@@ -214,16 +257,17 @@ pub fn run(
                     result,
                     did,
                     elapsed,
+                    credential_reads: vault.0.get(),
                 }
             }
         };
     }
 }
 
-/// Run with an admitted request and replies that take 100 ms each.
-pub fn admitted(setup: &Setup<'static>, mode: Mode, replies: &[Reply<'static>]) -> Outcome {
+/// Run with replies that take 100 ms each.
+pub fn listed(setup: &Setup<'static>, request: Request, replies: &[Reply<'static>]) -> Outcome {
     let script: Vec<_> = replies.iter().map(|&reply| (ms(100), reply)).collect();
-    run(setup, mode, ADMITTED, &script)
+    run(setup, request, &script)
 }
 
 /// `check=route:reason` for each choice.

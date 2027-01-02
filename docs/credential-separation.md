@@ -28,7 +28,7 @@ The official runner and the job's steps share one account. The runner writes `.r
 
 ## Implemented checks
 
-The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. No service calls it yet.
+The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. The [selector library](selector.md) calls its trust module. No service calls it yet.
 
 | Module | What it decides | What the caller must do |
 | --- | --- | --- |

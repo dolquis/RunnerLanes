@@ -5,7 +5,8 @@
 
 use crate::inventory::{Listing, Reply, Unreadable};
 use crate::setup::Setup;
-use crate::{local, Choice, Failure, Mode, Reason};
+use crate::{local, Choice, Failure, Reason};
+use runnerlanes_guard::trust::{self, Admitted, Refusal, Request};
 use runnerlanes_planner::{CheckRoute, Decision, Reason as Planner};
 use std::time::Duration;
 
@@ -18,13 +19,6 @@ pub const MAX_RELISTS: usize = 2;
 /// Pause between listings in local-only mode.
 pub const LOCAL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The trust decision. A refused request never leads to a [`Fetch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Admitted { repository: u64 },
-    Refused(&'static str),
-}
-
 /// What the caller must do next.
 #[derive(Debug)]
 pub enum Progress<'s, 'p> {
@@ -33,7 +27,8 @@ pub enum Progress<'s, 'p> {
     Done(Result<Vec<Choice<'p>>, Failure>),
 }
 
-/// Request one page. Only now may the caller use the management credential.
+/// Request one page. This is the only step that needs the management credential,
+/// so a refused request never leads to it.
 #[derive(Debug)]
 pub struct Fetch<'s, 'p> {
     run: Run<'s, 'p>,
@@ -53,7 +48,7 @@ pub struct Wait<'s, 'p> {
 #[derive(Debug)]
 struct Run<'s, 'p> {
     setup: &'s Setup<'p>,
-    repository: u64,
+    admitted: Admitted<'s>,
     local_only: bool,
     deadline: Duration,
     relists: usize,
@@ -62,23 +57,23 @@ struct Run<'s, 'p> {
 }
 
 /// Begin a batch `now` after the selector job started its work.
+///
+/// The trust decision comes first. A mode can narrow it but never widen it.
 pub fn start<'s, 'p>(
     setup: &'s Setup<'p>,
-    mode: Mode,
-    access: Access,
+    policy: &'s trust::Policy,
+    request: &Request<'_>,
     now: Duration,
 ) -> Progress<'s, 'p> {
-    if mode == Mode::HostedOnly {
-        return Progress::Done(Ok(explain(setup.hosted_only())));
-    }
-    let local_only = mode == Mode::LocalOnly;
-    let repository = match access {
-        Access::Admitted { repository } => repository,
-        Access::Refused(code) if local_only => return Progress::Done(Err(Failure::Refused(code))),
-        Access::Refused(code) => {
-            return Progress::Done(Ok(all_hosted(setup, Reason::Refused(code))));
-        }
+    let local_only = request.mode == "local_only";
+    let admitted = match trust::evaluate(policy, request) {
+        Ok(admitted) => admitted,
+        Err(Refusal::UnknownMode) => return Progress::Done(Err(Failure::UnknownMode)),
+        Err(Refusal::HostedOnly) => return Progress::Done(Ok(explain(setup.hosted_only()))),
+        Err(refusal) if local_only => return Progress::Done(Err(Failure::Refused(refusal))),
+        Err(refusal) => return Progress::Done(Ok(all_hosted(setup, Reason::Refused(refusal)))),
     };
+    let repository = admitted.repository();
 
     // Skip the listing if it could not change any route.
     if local_only {
@@ -94,7 +89,7 @@ pub fn start<'s, 'p>(
 
     Run {
         setup,
-        repository,
+        admitted,
         local_only,
         deadline: if local_only {
             setup.local_wait
@@ -108,6 +103,11 @@ pub fn start<'s, 'p>(
 }
 
 impl<'s, 'p> Fetch<'s, 'p> {
+    /// Proof for reading the credential, and the API origin to contact.
+    pub fn admitted(&self) -> &Admitted<'s> {
+        &self.run.admitted
+    }
+
     /// Page number, starting at 1. Ask for [`PAGE_SIZE`](crate::PAGE_SIZE) runners.
     pub fn page(&self) -> usize {
         self.page
@@ -148,7 +148,7 @@ impl<'s, 'p> Wait<'s, 'p> {
 
 impl<'s, 'p> Run<'s, 'p> {
     fn list(self, now: Duration) -> Progress<'s, 'p> {
-        let listing = Listing::new(self.setup, self.repository, now);
+        let listing = Listing::new(self.setup, self.admitted.repository(), now);
         self.fetch(listing, 1, now)
     }
 
@@ -201,8 +201,9 @@ impl<'s, 'p> Run<'s, 'p> {
 
     /// Whether a runner that is between registrations would add a local check.
     fn registering(&self, listing: &Listing) -> bool {
+        let repository = self.admitted.repository();
         let missing = |b: usize| {
-            !listing.sightings[b].registered && self.setup.bindings[b].repository == self.repository
+            !listing.sightings[b].registered && self.setup.bindings[b].repository == repository
         };
         let free = |b| self.is_free(listing, b);
         let current = locals(&self.setup.plan(free));

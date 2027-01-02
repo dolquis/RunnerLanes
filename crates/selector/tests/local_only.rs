@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use runnerlanes_guard::trust::Request;
 use runnerlanes_planner::{Check, CheckRoute, Environment, Policy, Target::*};
 use runnerlanes_selector::*;
 use std::time::Duration;
@@ -20,11 +21,7 @@ const PC_ONLY: Check = Check {
 #[test]
 fn checks_beyond_the_free_machines_queue_behind_the_least_work() {
     let setup = setup(&[WINDOWS, SECOND, PC_ONLY, FIXED]);
-    let outcome = admitted(
-        &setup,
-        Mode::LocalOnly,
-        &[page(&[pc_windows(), box_windows()])],
-    );
+    let outcome = listed(&setup, LOCAL_ONLY, &[page(&[pc_windows(), box_windows()])]);
     assert_eq!(
         show(&outcome),
         [
@@ -34,9 +31,9 @@ fn checks_beyond_the_free_machines_queue_behind_the_least_work() {
             "fixed=hosted-linux:no_candidate",
         ]
     );
-    let outcome = admitted(
+    let outcome = listed(
         &setup,
-        Mode::LocalOnly,
+        LOCAL_ONLY,
         &[page(&[pc_windows(), busy(box_windows())])],
     );
     let queued = show(&outcome)
@@ -52,7 +49,7 @@ fn work_in_progress_counts_when_queues_are_balanced() {
     let make = |id| Check { id, ..WINDOWS };
     let setup = setup(Vec::leak(["a", "b", "c"].map(make).into()));
     let listing = page(&[pc_windows(), busy(box_windows())]);
-    let outcome = admitted(&setup, Mode::LocalOnly, &[listing]);
+    let outcome = listed(&setup, LOCAL_ONLY, &[listing]);
     assert_eq!(
         show(&outcome),
         [
@@ -101,33 +98,33 @@ fn a_later_combination_wins_if_more_checks_start_at_once() {
         runner(4, "Linux", "X64", "box-wsl"),
         runner(5, "Windows", "X64", "tower-win"),
     ];
-    let outcome = admitted(&setup, Mode::LocalOnly, &[page(&all)]);
+    let outcome = listed(&setup, LOCAL_ONLY, &[page(&all)]);
     assert!(show(&outcome).iter().all(|s| s.ends_with(":assigned")));
 }
 
 #[test]
 fn a_busy_runner_is_chosen_and_reported_as_queued() {
     let setup = setup(&[LINUX]);
-    let outcome = admitted(&setup, Mode::LocalOnly, &[page(&[busy(pc_linux())])]);
+    let outcome = listed(&setup, LOCAL_ONLY, &[page(&[busy(pc_linux())])]);
     assert_eq!(show(&outcome), ["linux=pc-linux:queued"]);
     assert_eq!(outcome.did, [Did::Fetched(1)]);
 }
 
 #[test]
 fn checks_without_candidates_stay_hosted_without_a_listing() {
-    let outcome = run(&setup(&[FIXED]), Mode::LocalOnly, ADMITTED, &[]);
+    let outcome = run(&setup(&[FIXED]), LOCAL_ONLY, &[]);
     assert_eq!(show(&outcome), ["fixed=hosted-linux:no_candidate"]);
 }
 
 #[test]
 fn two_environments_of_one_machine_are_never_mixed() {
     // No state of the machine can serve both, so there is nothing to wait for.
-    let outcome = run(&setup(&[PC_ONLY, LINUX]), Mode::LocalOnly, ADMITTED, &[]);
+    let outcome = run(&setup(&[PC_ONLY, LINUX]), LOCAL_ONLY, &[]);
     assert_eq!(outcome.result, Err(Failure::Unplaceable));
 
     // The guest is needed, so Windows moves to the other machine.
     let all = page(&[pc_windows(), pc_linux(), box_windows()]);
-    let outcome = admitted(&setup(&[WINDOWS, SECOND, LINUX]), Mode::LocalOnly, &[all]);
+    let outcome = listed(&setup(&[WINDOWS, SECOND, LINUX]), LOCAL_ONLY, &[all]);
     assert_eq!(
         show(&outcome),
         [
@@ -137,8 +134,12 @@ fn two_environments_of_one_machine_are_never_mixed() {
         ]
     );
 
-    let other = Access::Admitted { repository: 8 };
-    let outcome = run(&setup(&[LINUX]), Mode::LocalOnly, other, &[]);
+    let other = |request| Request {
+        repository: Some(8),
+        head_repository: Some(8),
+        ..request
+    };
+    let outcome = run(&setup(&[LINUX]), other(LOCAL_ONLY), &[]);
     assert_eq!(outcome.result, Err(Failure::Unplaceable));
 }
 
@@ -154,7 +155,7 @@ fn unavailable_runners_are_awaited_up_to_the_limit() {
         page(&[busy(pc_windows()), pc_linux()]),
         page(&[busy(pc_windows()), busy(pc_linux())]),
     ] {
-        let outcome = admitted(&setup, Mode::LocalOnly, &[state, state, ready]);
+        let outcome = listed(&setup, LOCAL_ONLY, &[state, state, ready]);
         assert_eq!(show(&outcome), ["linux=pc-linux:assigned"]);
         let waits = [Did::Waited(LOCAL_INTERVAL); 2];
         assert_eq!(
@@ -168,7 +169,7 @@ fn unavailable_runners_are_awaited_up_to_the_limit() {
             ]
         );
 
-        let outcome = admitted(&setup, Mode::LocalOnly, &[state]);
+        let outcome = listed(&setup, LOCAL_ONLY, &[state]);
         assert_eq!(outcome.result, Err(Failure::LocalUnavailable));
         assert!(outcome.elapsed <= DEFAULT_LOCAL_WAIT);
         assert!(outcome.elapsed + LOCAL_INTERVAL >= DEFAULT_LOCAL_WAIT);
@@ -181,7 +182,7 @@ fn the_wait_limit_holds_for_slow_replies_and_every_setting() {
         let setup = Setup::new(policy(&[LINUX]), BINDINGS, wait).unwrap();
         for time in (0..=2500).step_by(250) {
             let script = [(ms(time), page(&[]))];
-            let outcome = run(&setup, Mode::LocalOnly, ADMITTED, &script);
+            let outcome = run(&setup, LOCAL_ONLY, &script);
             assert!(outcome.elapsed <= wait);
             assert!(outcome.result.is_err());
         }
@@ -191,7 +192,7 @@ fn the_wait_limit_holds_for_slow_replies_and_every_setting() {
 #[test]
 fn a_failed_repeat_is_an_error_even_after_a_complete_listing() {
     let script = [page(&[]), Reply::Disconnected];
-    let outcome = admitted(&setup(&[LINUX]), Mode::LocalOnly, &script);
+    let outcome = listed(&setup(&[LINUX]), LOCAL_ONLY, &script);
     let unavailable = Failure::Unreadable(Unreadable::Unavailable);
     assert_eq!(outcome.result, Err(unavailable));
 }
@@ -235,11 +236,11 @@ fn the_search_is_bounded_and_automatic_mode_is_not_limited_by_it() {
         .map(|n| runner(n, "Windows", "X64", leak(format!("m{n}-win"))))
         .chain((0..12).map(|n| runner(50 + n, "Linux", "X64", leak(format!("m{n}-wsl")))))
         .collect();
-    let outcome = admitted(&wide(12), Mode::LocalOnly, &[page(&ready)]);
+    let outcome = listed(&wide(12), LOCAL_ONLY, &[page(&ready)]);
     assert!(show(&outcome).iter().all(|s| s.ends_with(":assigned")));
-    let outcome = run(&wide(13), Mode::LocalOnly, ADMITTED, &[]);
+    let outcome = run(&wide(13), LOCAL_ONLY, &[]);
     assert_eq!(outcome.result, Err(Failure::TooManyCombinations));
-    let outcome = admitted(&wide(13), Mode::Auto, &[Reply::Disconnected]);
+    let outcome = listed(&wide(13), AUTO, &[Reply::Disconnected]);
     assert!(outcome.result.is_ok());
 }
 
@@ -295,7 +296,7 @@ fn placement_matches_an_exhaustive_search() {
                 let all = [pc_windows(), pc_linux(), box_windows()];
                 let seen = all.into_iter().zip(states);
                 let seen: Vec<_> = seen.filter_map(|(r, s)| observed(r, s)).collect();
-                let outcome = admitted(&setup, Mode::LocalOnly, &[page(&seen)]);
+                let outcome = listed(&setup, LOCAL_ONLY, &[page(&seen)]);
 
                 let expected = exhaustive(checks, states);
                 let Ok(choices) = &outcome.result else {
@@ -342,7 +343,7 @@ fn priority_decides_who_starts_first() {
         ..PC_ONLY
     };
     let setup = setup(Vec::leak(vec![low, urgent]));
-    let outcome = admitted(&setup, Mode::LocalOnly, &[page(&[pc_windows()])]);
+    let outcome = listed(&setup, LOCAL_ONLY, &[page(&[pc_windows()])]);
     assert_eq!(
         show(&outcome),
         ["low=pc-windows:queued", "pc-only=pc-windows:assigned"]

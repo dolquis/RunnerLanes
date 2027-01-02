@@ -1,8 +1,9 @@
 //! Offline decisions for a hosted selector.
 //!
 //! The selector lists runners once for a whole batch and turns the listing into
-//! one route per check. This library holds the rules and the time limits. It has
-//! no clock, network access or credential. [`start`] and the steps it returns
+//! one route per check. This library holds the rules and the time limits. The
+//! guard library decides whether a request may list runners at all. Neither has a
+//! clock, network access or a credential. [`start`] and the steps it returns
 //! tell the caller what to do next, and the caller reports what happened.
 //!
 //! Output carries IDs from the trusted policy and fixed reason codes only. Text
@@ -16,33 +17,14 @@ mod setup;
 pub use inventory::{Label, Page, Reply, Runner, Unreadable, MAX_AGE, MAX_PAGES, PAGE_SIZE};
 pub use local::MAX_COMBINATIONS;
 pub use session::{
-    start, Access, Fetch, Progress, Wait, AUTO_BUDGET, LOCAL_INTERVAL, MAX_RELISTS,
-    RELIST_INTERVAL, REQUEST_TIMEOUT,
+    start, Fetch, Progress, Wait, AUTO_BUDGET, LOCAL_INTERVAL, MAX_RELISTS, RELIST_INTERVAL,
+    REQUEST_TIMEOUT,
 };
 pub use setup::{Binding, Setup, SetupError, DEFAULT_LOCAL_WAIT, MAX_LOCAL_WAIT};
 
+use runnerlanes_guard::trust::Refusal;
 use runnerlanes_planner::CheckRoute;
 use std::fmt;
-
-/// What the workflow asked for. It never overrides the trust decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Auto,
-    HostedOnly,
-    LocalOnly,
-}
-
-impl Mode {
-    /// An unknown name is an error for every request, never a hosted route.
-    pub fn parse(name: &str) -> Result<Self, Failure> {
-        match name {
-            "auto" => Ok(Self::Auto),
-            "hosted_only" => Ok(Self::HostedOnly),
-            "local_only" => Ok(Self::LocalOnly),
-            _ => Err(Failure::UnknownMode),
-        }
-    }
-}
 
 /// Why a check got its route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +34,7 @@ pub enum Reason {
     /// Local-only mode placed the check behind other work on its machine.
     Queued,
     /// The trust decision refused local machines.
-    Refused(&'static str),
+    Refused(Refusal),
     /// The runner listing could not be used.
     Unreadable(Unreadable),
 }
@@ -68,7 +50,7 @@ impl fmt::Display for Reason {
             Self::Placement(Planner::NotAccepting) => "not_accepting",
             Self::Placement(Planner::SlotTaken) => "slot_taken",
             Self::Queued => "queued",
-            Self::Refused(code) => code,
+            Self::Refused(refusal) => return refusal.fmt(f),
             Self::Unreadable(cause) => return cause.fmt(f),
         })
     }
@@ -86,9 +68,11 @@ pub struct Choice<'p> {
 /// replace a failure with hosted routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    /// The mode is unknown. This is an error even for a request that is refused
+    /// anyway.
     UnknownMode,
     /// Local-only mode cannot override the trust decision.
-    Refused(&'static str),
+    Refused(Refusal),
     /// Local-only mode has no usable listing.
     Unreadable(Unreadable),
     /// Local-only mode cannot tell machines or registrations apart.
@@ -107,7 +91,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UnknownMode => "unknown_mode",
-            Self::Refused(code) => code,
+            Self::Refused(refusal) => return refusal.fmt(f),
             Self::Unreadable(cause) => return cause.fmt(f),
             Self::AmbiguousInventory => "ambiguous_inventory",
             Self::Unplaceable => "unplaceable",

@@ -9,7 +9,9 @@ edition = "2021"
 publish = false
 
 [dev-dependencies]
+runnerlanes-guard = { path = "../../crates/guard" }
 runnerlanes-planner = { path = "../../crates/planner" }
+runnerlanes-selector = { path = "../../crates/selector" }
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
