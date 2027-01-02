@@ -20,7 +20,7 @@ Changes to the [selector workflow](docs/selector.md#how-the-token-is-protected) 
 
 Changes to the [supervisor library](docs/host-supervisor.md) need a synthetic case for the normal path and for a crash. The crash tests stop the supervisor before and after every action. Never let a test touch a real runner, its directory or its processes.
 
-Changes to the [GitHub client](docs/host-supervisor.md#talk-to-github) need a synthetic answer for the success and for each new failure. The client has its own workspace. After [preparing its dependencies](docs/development-tools.ja.md), run the following. Never send a test request to the real service.
+Changes to the [GitHub client](docs/host-supervisor.md#talk-to-github) need a synthetic answer for the success and for each new failure. The client has its own workspace. After [preparing its dependencies](docs/development-tools.ja.md), run the following. Run it as well after changing a public type of the guard or supervisor library, because the root checks do not build the client. Never send a test request to the real service.
 
 - `cargo fmt --all --manifest-path services/github/Cargo.toml -- --check`
 - `cargo clippy --manifest-path services/github/Cargo.toml --all-targets --locked --offline -- -D warnings`
