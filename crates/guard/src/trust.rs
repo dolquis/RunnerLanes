@@ -33,6 +33,8 @@ pub struct Policy {
 pub enum PolicyError {
     /// The origin is not `https://` followed by a lowercase host name.
     InvalidOrigin,
+    /// The repository ID is zero, which GitHub never assigns.
+    InvalidRepository,
     InvalidTrustDomain,
     DuplicateRepository,
 }
@@ -47,6 +49,9 @@ impl Policy {
         }
         let mut ids = BTreeSet::new();
         for repository in &repositories {
+            if repository.id == 0 {
+                return Err(PolicyError::InvalidRepository);
+            }
             if !is_label(&repository.trust_domain) {
                 return Err(PolicyError::InvalidTrustDomain);
             }

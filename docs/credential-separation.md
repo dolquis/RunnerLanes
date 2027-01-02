@@ -33,14 +33,20 @@ The [guard library](../crates/guard/src/lib.rs) works on values that its caller 
 | Module | What it decides | What the caller must do |
 | --- | --- | --- |
 | [`trust`](../crates/guard/src/trust.rs) | Whether a request may reach the vault. Reading the vault needs the result of an accepted request, so evaluate each request again. Local-only mode passes the same checks. Hosted-only and unknown modes are refused | Take the facts from GitHub. Treat a refusal as no local capacity and leave the hosted route to the selector |
-| [`workspace`](../crates/guard/src/workspace.rs) | Relative cache and work paths from the repository ID, trust domain, slot, native or guest worker, OS, architecture and toolchain. A work path also has the registration ID and is never reused | Create the work directory and fail if it exists. Set ACLs and refuse links |
+| [`workspace`](../crates/guard/src/workspace.rs) | Relative cache and work paths from the repository ID, trust domain, slot, native or guest worker, OS, architecture and toolchain. A work path also ends in a number for that worker | Choose a number that was never used on the host. Create the work directory and fail if it exists. Set ACLs and refuse links |
 | [`environment`](../crates/guard/src/environment.rs) | The worker's complete environment from named rules. Common path and account names need fixed values. A guest inherits nothing. Names that suggest a credential and values that contain a registered secret are refused | Choose the rules for each platform, check that no other inherited value points at the management account and supply the execution account's paths |
-| [`handoff`](../crates/guard/src/handoff.rs) | Delivery of one just-in-time configuration over standard input. Text that does not start like an encoded JSON object is refused, which excludes registration tokens | Run a launcher in the worker's account and close the stream |
+| [`handoff`](../crates/guard/src/handoff.rs) | Delivery of one just-in-time configuration over standard input, and the start of the runner process with it. Text that does not start like an encoded JSON object is refused, which excludes registration tokens | Run a launcher in the worker's account and close the stream |
 | [`secrecy`](../crates/guard/src/secrecy.rs) | Replacement of registered secrets in text and streams, and a scan that reports only the output's name and position | Register every secret, give each stream its own writer and call `finish` when that stream ends |
 
 A request is admitted only for `push`, `pull_request` or `workflow_dispatch` in a listed private repository, with its head in the same repository. A bot as author, actor or rerun initiator refuses it, and so does any missing fact. There is no list of people. [Everyone who can push](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository) to that repository can run code under `rl-exec`. Write access to the repository is part of this boundary.
 
-Redaction has limits. It finds the exact value and its base64 form, with any character percent-encoded or JSON-escaped. It misses hexadecimal, UTF-16, line-wrapped base64, text escaped twice, compressed, encrypted or hashed forms and most fragments. It cannot clean a memory dump. Keep free text out of replies and diagnostics, and treat redaction as a second check.
+The work number is not GitHub's runner ID. The call that [creates a just-in-time configuration](https://docs.github.com/en/rest/actions/self-hosted-runners) takes the work folder and returns the runner ID, so the folder must be named first. Save both numbers in the ownership record. Ownership checks use the runner ID.
+
+Keep the root of the work area short on Windows. A path has [at most 260 characters](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation), including the final null, unless the system and the program both enable long paths. Labels can have 40 characters each, and the longest relative work path has 193. That leaves 66 for the root, the separators and the files of the job, which is too little for most builds. With three labels of 10 characters and a root of 20, the full work path has at most 124 characters, and 135 remain for a separator and the files.
+
+Checks on variable names have limits too. They refuse whole words such as `TOKEN` or `KEY` between underscores. Names such as `GH_PAT`, `NPM_AUTH` and `APIKEY` pass. A value under such a name is refused only if it contains a registered secret.
+
+Redaction has limits. It finds the exact value and its base64 form, with any character percent-encoded or JSON-escaped. It misses hexadecimal, UTF-16, line-wrapped base64, text escaped twice, compressed, encrypted or hashed forms and most fragments. It also misses the decoded content of a just-in-time configuration, which includes the runner's own credentials. Never decode one for a log or diagnosis. It cannot clean a memory dump. Keep free text out of replies and diagnostics, and treat redaction as a second check.
 
 The tests start real child processes with synthetic values and use buffers for IPC, logs, diagnostics and crash records. They do not cover a real pipe, service log, crash handler or vault.
 
@@ -84,17 +90,17 @@ A guest gets the just-in-time configuration for its own runner and nothing else 
 
 ## Revoke and recover
 
-Follow this order for a suspected leak, a lost host or a registration that no longer matches its worker. Revocation does not wait for a drain. Each later step needs the evidence from the one before it.
+Follow this order for a suspected leak, a lost host or a registration that no longer matches its worker. Start steps 1 and 2 together. Neither waits for the other, and revocation does not wait for a drain. From step 3 on, each step needs the evidence from the ones before it.
 
-1. **Revoke at the source.** Delete a leaked [GitHub App private key](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) after adding its replacement to the app, and [revoke live installation tokens](https://docs.github.com/en/rest/apps/installations). Removing one token leaves the key usable. For leaked just-in-time material, remove that exact registration.
-2. **Close admission.** Stop advertising every slot the credential could reach. An ordinary drain lets the current job finish. If the job itself is suspect, an authorized operator cancels it and confirms that it stopped.
+1. **Close admission.** Stop advertising every slot the credential could reach. An ordinary drain lets the current job finish. If the job itself is suspect, an authorized operator cancels it and confirms that it stopped.
+2. **Revoke at the source.** Delete a leaked [GitHub App private key](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) after adding its replacement to the app, and [revoke live installation tokens](https://docs.github.com/en/rest/apps/installations). Removing one token leaves the key usable. For leaked just-in-time material, remove that exact registration. GitHub can refuse this while the runner has a job. A runner controller in its `actions` organization [records a 422 response](https://github.com/actions/actions-runner-controller/blob/master/controllers/actions.summerwind.net/runner_graceful_stop.go) for that case, which the API reference does not explain. Then an authorized operator cancels the job. Confirm that it stopped and that the registration is gone, and remove the registration if it remains.
 3. **Store the replacement** in the management vault only. The revoked credential can no longer query or remove registrations.
-4. **Establish ownership.** Match the registration ID, repository, process identity with its start time and account, and the slot's ownership record. A matching name proves nothing.
+4. **Establish ownership.** Match GitHub's runner ID for the registration, the repository, process identity with its start time and account, and the slot's ownership record. A matching name proves nothing.
 5. **Retire what is owned.** Confirm that the worker and its children exited, then remove the registration by ID. Clean the work area. Discard the cache if the job or its account is suspect.
 6. **Register again** under a new name. Confirm exactly one registration for the slot. Never replace an existing runner that has the same name.
 7. **Reopen admission** after the [admission checks](control-plane.md#admission-and-recovery) pass.
 
-Stop at the current step and keep admission closed if the evidence is missing or contradictory. Report a bounded reason and leave the process, registration and files untouched. Only an authorized operator can resolve an unknown owner.
+If the evidence is missing or contradictory, keep admission closed and do not go on to the next step. Unconfirmed revocation never reopens admission or delays its closing. Report a bounded reason and leave the process, registration and files untouched. Only an authorized operator can resolve an unknown owner.
 
 ### Worked cases
 
@@ -102,8 +108,10 @@ Slot `slot-a`, registrations `101` and `102` and the accounts are synthetic. The
 
 | Evidence | Decision |
 | --- | --- |
-| The credential is revoked. Record, process and registration `101` agree, and the worker is busy | Close admission and wait. After exit, remove `101`, register once and reopen |
-| The credential is revoked and no replacement is stored | Close admission and stop at step 3. Ownership cannot be checked against GitHub |
+| Revocation of the credential cannot be confirmed | Close admission anyway and keep it closed. Stop at step 2 and retry or escalate the revocation |
+| The credential is revoked and its replacement is stored. Record, process and registration `101` agree, and the worker is busy | Keep admission closed and wait. After exit, remove `101`, register once and reopen |
+| The credential is revoked and no replacement is stored | Keep admission closed and stop at step 3. Ownership cannot be checked against GitHub |
+| The configuration for `101` leaked and GitHub refuses to remove it during a job | Keep admission closed. An authorized operator cancels the job. Confirm that it stopped and that `101` is gone before step 3 |
 | The record names `101`. GitHub lists `101` and no process exists | Confirm that no child survives and that GitHub does not report the runner busy. Then remove `101` and continue |
 | The record names `101`. GitHub lists `102` with the same runner name | Stop at step 4. Remove neither registration |
 | A worker runs under `rl-exec`, but the ownership record is missing | Stop at step 4. Do not kill the process |
@@ -124,7 +132,7 @@ Documents and synthetic tests cannot settle these points. Check them on disposab
 | macOS processes | Group cleanup, wake behavior, and where crash reports for the daemon are written and who can read them |
 | WSL2 | Whether the guest owner can run a distribution without an interactive logon, and the effect of each `wsl.conf` setting |
 | Lima | Actual mounts, sockets and forwarded ports in plain mode, and who can read the VM's disk on the host |
-| GitHub | Whether a running worker finishes after the management credential is revoked, and how long a removed registration can still act |
+| GitHub | Whether a running worker finishes after the management credential is revoked, how long a removed registration can still act, and how removal responds while a job runs |
 | Handoff | Whether the runner accepts a configuration returned by GitHub through the launcher, and whether any process other than the runner can read it |
 | Outputs | Whether the service log, real IPC replies and operating system crash records stay free of a synthetic secret |
 | Peer checks | Refusal of the execution and guest accounts on the real pipe and socket |

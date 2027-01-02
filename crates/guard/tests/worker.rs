@@ -15,6 +15,7 @@ use std::panic;
 use std::process::{Command, Stdio};
 
 const ROLE: &str = "WORKER_ROLE";
+const JIT_VARIABLE: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 
 fn here() -> Os {
     if cfg!(windows) {
@@ -76,14 +77,23 @@ fn child_process() {
             }
         }
         "launcher" => {
-            let mut runner = Command::new("synthetic-runner");
-            JitConfig::receive(io::stdin()).unwrap().set_on(&mut runner);
-            let (name, value) = runner.get_envs().next().unwrap();
-            let same = value.unwrap().as_encoded_bytes() == jit().secret().expose();
-            let in_arguments = runner.get_args().next().is_some();
-            let inherited = env::var_os(name).is_some();
-            writeln!(out, "\nreceived={same} {in_arguments} {inherited}").unwrap();
+            let config = JitConfig::receive(io::stdin()).unwrap();
+            let command = child("runner", &Redactor::new([config.secret()]));
+            let runner = config.start(command).unwrap();
+            out.write_all(&runner.wait_with_output().unwrap().stdout)
+                .unwrap();
+            let kept = env::var_os(JIT_VARIABLE).is_some();
+            writeln!(out, "\nlauncher_kept={kept}").unwrap();
         }
+        "runner" => {
+            let config = jit();
+            let expected = config.secret().expose();
+            let same = env::var_os(JIT_VARIABLE).unwrap().as_encoded_bytes() == expected;
+            let in_arguments = env::args_os().any(|a| a.as_encoded_bytes() == expected);
+            writeln!(out, "\nreceived={same} in_arguments={in_arguments}").unwrap();
+        }
+        // A receiver that leaves without reading.
+        "gone" => std::process::exit(4),
         // A careless worker that repeats its registration material.
         "echo" | "cut" => {
             let mut text = vec![];
@@ -132,7 +142,8 @@ fn the_configuration_travels_on_standard_input_only() {
     let output = process.wait_with_output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("received=true false false"));
+    assert!(text.contains("received=true in_arguments=false\n"));
+    assert!(text.contains("launcher_kept=false\n"));
 }
 
 #[test]
@@ -146,12 +157,25 @@ fn other_registration_material_is_refused() {
         "ey-_JJJJ",
         "exJJJJJJ",
         "ezJJJJJJ",
+        // Three padding characters, then `{$` and `{` with a NUL character.
+        "eyJJJ===",
+        "eyQJJJJJ",
+        "ewAJJJJJ",
         &long,
     ] {
         assert!(JitConfig::new(text).is_err());
         assert!(JitConfig::receive(text.as_bytes()).is_err());
     }
-    assert!(JitConfig::new("eyJJJJJJJJJ=").is_ok());
+    // An object can start with a quote or with any JSON white space.
+    for text in [
+        "eyJJJJJJJJJ=",
+        "eyAJJJJJ",
+        "ewkJJJJJ",
+        "ewoJJJJJ",
+        "ew0JJJJJ",
+    ] {
+        assert!(JitConfig::new(text).is_ok());
+    }
 }
 
 // The text outputs of one worker. Real IPC, logging and crash handlers would
@@ -177,6 +201,7 @@ impl Outputs {
 enum Path {
     Normal,
     StartFailure,
+    HandoffFailure,
     Disconnect,
 }
 
@@ -185,12 +210,12 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
     let redactor = Redactor::new([&management, config.secret()]);
     let mut command = match path {
         Path::Normal => child("echo", &redactor),
+        Path::HandoffFailure => child("gone", &redactor),
         Path::StartFailure => {
             let mut command = Command::new("synthetic-runner-that-does-not-exist");
             let rules = [("LANG", Fixed("C"))];
             let rules = Allowlist::new(here(), Destination::Native, &rules).unwrap();
             rules.build([], &redactor).unwrap().apply(&mut command);
-            config.set_on(&mut command);
             command
         }
         Path::Disconnect => child("cut", &redactor),
@@ -203,13 +228,36 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
     log.write_all(b"\nAuthorization: Basic eDpt").unwrap();
     log.write_all("bW1t".repeat(13).as_bytes()).unwrap();
     log.write_all(b"\n").unwrap();
-    let reason = match command.spawn() {
+    writeln!(log, "{config:?}").unwrap();
+    let arguments = command.get_args().map(|a| a.as_encoded_bytes());
+    let arguments = arguments.collect::<Vec<_>>().join(&b' ');
+    // A launcher starts the runner with the configuration. The supervisor
+    // starts a launcher without it and sends it afterwards.
+    let (started, config) = match path {
+        Path::StartFailure => (config.start(command), None),
+        _ => (command.spawn(), Some(config)),
+    };
+    // Error text is checked before redaction, which could hide a leak.
+    let plain = |error: io::Error| {
+        let text = format!("{error} {error:?}");
+        assert!(redactor.scan(&[("error", text.as_bytes())]).is_empty());
+        text
+    };
+    let reason = match started {
         Err(error) => {
-            writeln!(log, "start failed: {error} {config:?}").unwrap();
+            writeln!(log, "start failed: {}", plain(error)).unwrap();
             "start_failed"
         }
         Ok(mut process) => {
-            config.send(process.stdin.take().unwrap()).unwrap();
+            let input = process.stdin.take().unwrap();
+            if matches!(path, Path::HandoffFailure) {
+                // Wait first, so that the write meets a closed pipe.
+                process.wait().unwrap();
+            }
+            let sent = config.unwrap().send(input).map_err(plain);
+            if let Err(error) = &sent {
+                writeln!(log, "handoff failed: {error}").unwrap();
+            }
             // Each stream can stop inside a secret, so each has its own writer.
             let mut stdout = redactor.writer(vec![]);
             let mut stderr = redactor.writer(vec![]);
@@ -218,7 +266,9 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
             for stream in [stdout, stderr] {
                 log.write_all(&stream.finish().unwrap()).unwrap();
             }
-            if process.wait().unwrap().success() {
+            if sent.is_err() {
+                "handoff_failed"
+            } else if process.wait().unwrap().success() {
                 "completed"
             } else {
                 "disconnected"
@@ -231,8 +281,6 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
     let payload = panic::catch_unwind(|| panic::resume_unwind(Box::new(payload))).unwrap_err();
     let crash = redactor.redact(payload.downcast_ref::<Vec<u8>>().unwrap());
 
-    let arguments = command.get_args().map(|a| a.as_encoded_bytes());
-    let arguments = arguments.collect::<Vec<_>>().join(&b' ');
     let reply = format!(r#"{{"version":1,"request_id":"demo-7","reason":"{reason}"}}"#);
     let diagnosis = format!("{management:?} {reason}");
     let outputs = Outputs(BTreeMap::from([
@@ -250,6 +298,7 @@ fn no_output_contains_a_secret_on_any_path() {
     for (path, expected) in [
         (Path::Normal, "completed"),
         (Path::StartFailure, "start_failed"),
+        (Path::HandoffFailure, "handoff_failed"),
         (Path::Disconnect, "disconnected"),
     ] {
         let (outputs, redactor, reason) = run(path);
@@ -311,6 +360,22 @@ fn unsafe_rules_are_refused_by_position() {
         let rules = [("FIRST", Fixed("x")), (name, source)];
         let error = Allowlist::new(os, destination, &rules).err().unwrap();
         assert_eq!((error.rule, error.problem), (1, problem), "{name}");
+    }
+    for word in [
+        "TOKEN",
+        "TOKENS",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "KEY",
+    ] {
+        for name in [word.to_owned(), format!("my_{word}_2").to_lowercase()] {
+            let error = Allowlist::new(Os::Linux, Native, &[(&name, Fixed("x"))]);
+            assert_eq!(error.err().unwrap().problem, ManagementName, "{name}");
+        }
     }
     let fixed = [("PATH", Fixed("/bin")), ("ProgramFiles(x86)", Fixed("x"))];
     assert!(Allowlist::new(Os::Linux, Guest, &fixed).is_ok());

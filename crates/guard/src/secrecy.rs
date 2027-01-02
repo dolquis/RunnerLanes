@@ -4,12 +4,16 @@
 //! bounded reason codes, so that no free text needs cleaning in the first place.
 //!
 //! A registered value is found as is and in base64 (standard and URL-safe, at any
-//! alignment). In both forms, any character may be percent-encoded or
-//! JSON-escaped. Each line of a multi-line value is also matched alone. Other
-//! forms pass through: hexadecimal, UTF-16, wrapped base64, repeated escaping,
-//! compressed, encrypted or hashed data, and fragments of a value. Up to one
-//! base64 character on each side of a match can remain. Process memory is not
-//! cleared, so a memory dump can still contain secrets.
+//! alignment). In both forms, any character may be percent-encoded as UTF-8 or
+//! JSON-escaped. Bytes that are not UTF-8 have no JSON form, so they are found
+//! only as is, percent-encoded or in base64. Each line of a multi-line value is
+//! also matched alone.
+//!
+//! Other forms pass through: hexadecimal, UTF-16, wrapped base64, repeated
+//! escaping, compressed, encrypted or hashed data, the decoded content of a
+//! value that is itself encoded, and fragments of a value. Up to one base64
+//! character on each side of a match can remain. Process memory is not cleared,
+//! so a memory dump can still contain secrets.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -122,16 +126,11 @@ impl Redactor {
     fn look(&self, text: &[u8]) -> Found {
         let mut found = Found::default();
         for pattern in &self.patterns {
-            // A value can itself look like an escape, so try it unchanged too.
-            if text.starts_with(pattern) {
-                found.len = found.len.max(pattern.len());
-            } else if pattern.starts_with(text) {
-                found.cut_off = true;
-            }
-            match escaped_len(pattern, text) {
-                Some(Ok(len)) => found.len = found.len.max(len),
-                Some(Err(CutOff)) => found.cut_off = true,
-                None => {}
+            // Most positions cannot start a secret. Skip them cheaply.
+            if matches!(text.first(), Some(b'%' | b'\\')) || text.first() == pattern.first() {
+                let next = Reading::of(pattern, text);
+                found.len = found.len.max(next.len);
+                found.cut_off |= next.cut_off;
             }
         }
         found
@@ -146,38 +145,118 @@ struct Found {
     cut_off: bool,
 }
 
-struct CutOff;
+// Reads a text as one pattern, with any character escaped.
+//
+// A value can contain text that looks like an escape, so the same text can have
+// several readings. All of them are followed. Readings that end at the same
+// position are merged, which keeps the work polynomial.
+struct Reading<'a> {
+    text: &'a [u8],
+    // Positions after the part of the pattern read so far.
+    ends: Vec<usize>,
+    spare: Vec<usize>,
+    cut_off: bool,
+}
 
-// Length of the text that spells the pattern, with any character escaped.
-fn escaped_len(pattern: &[u8], text: &[u8]) -> Option<Result<usize, CutOff>> {
-    let mut at = 0;
-    for &byte in pattern {
-        let rest = &text[at..];
-        let hex = |from: usize, to: usize| {
-            let digits = std::str::from_utf8(rest.get(from..to)?).ok()?;
-            u32::from_str_radix(digits, 16).ok()
+impl<'a> Reading<'a> {
+    fn of(pattern: &[u8], text: &'a [u8]) -> Found {
+        let mut reading = Self {
+            text,
+            ends: vec![0],
+            spare: vec![],
+            cut_off: false,
         };
-        let short = match byte {
-            8 => b'b',
-            b'\t' => b't',
-            b'\n' => b'n',
-            12 => b'f',
-            b'\r' => b'r',
-            other => other,
-        };
-        let can_be_short = matches!(byte, 8..=10 | 12 | 13 | b'"' | b'\\' | b'/');
-        at += match rest {
-            [] => return Some(Err(CutOff)),
-            [b'%', ..] if hex(1, 3) == Some(byte.into()) => 3,
-            [b'\\', b'u', ..] if hex(2, 6) == Some(byte.into()) => 6,
-            [b'\\', next, ..] if can_be_short && *next == short => 2,
-            [b'%'] | [b'%', _] | [b'\\'] => return Some(Err(CutOff)),
-            [b'\\', b'u', digits @ ..] if digits.len() < 4 => return Some(Err(CutOff)),
-            [first, ..] if *first == byte => 1,
-            _ => return None,
-        };
+        let mut rest = pattern;
+        while !rest.is_empty() && !reading.ends.is_empty() {
+            // Decode one character at a time. Most readings stop early, and a
+            // pattern can be long.
+            let head = &rest[..rest.len().min(4)];
+            let valid = head.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+            let length = if let Some(character) = valid.chars().next() {
+                reading.character(character);
+                character.len_utf8()
+            } else {
+                reading.byte(rest[0]);
+                1
+            };
+            rest = &rest[length..];
+        }
+        Found {
+            len: reading.ends.last().copied().unwrap_or(0),
+            cut_off: reading.cut_off,
+        }
     }
-    Some(Ok(at))
+
+    // JSON escapes a whole character, with two units outside the basic plane.
+    fn character(&mut self, character: char) {
+        let mut after = Vec::new();
+        for index in 0..self.ends.len() {
+            let at = self.ends[index];
+            if self.text.get(at) == Some(&b'\\') {
+                let mut units = [0; 2];
+                let units = character.encode_utf16(&mut units).iter();
+                let escape: String = units.map(|unit| format!("\\u{unit:04x}")).collect();
+                after.extend(self.escape(at, &escape));
+            }
+        }
+        for &byte in character.encode_utf8(&mut [0; 4]).as_bytes() {
+            self.byte(byte);
+        }
+        if !after.is_empty() {
+            self.ends.extend(after);
+            self.merge();
+        }
+    }
+
+    // Percent-encoding works on bytes. So do short JSON escapes, which exist
+    // for ASCII only.
+    fn byte(&mut self, byte: u8) {
+        let from = std::mem::replace(&mut self.ends, std::mem::take(&mut self.spare));
+        for &at in &from {
+            let Some(&first) = self.text.get(at) else {
+                self.cut_off = true;
+                continue;
+            };
+            if first == byte {
+                self.ends.push(at + 1);
+            }
+            let escape = match (first, byte) {
+                (b'%', _) => format!("%{byte:02x}"),
+                (b'\\', 8) => "\\b".into(),
+                (b'\\', b'\t') => "\\t".into(),
+                (b'\\', b'\n') => "\\n".into(),
+                (b'\\', 12) => "\\f".into(),
+                (b'\\', b'\r') => "\\r".into(),
+                (b'\\', b'"' | b'\\' | b'/') => format!("\\{}", char::from(byte)),
+                _ => continue,
+            };
+            let end = self.escape(at, &escape);
+            self.ends.extend(end);
+        }
+        self.spare = from;
+        self.spare.clear();
+        self.merge();
+    }
+
+    // The position after an escape, if the text has it. Hexadecimal digits can
+    // have either case. Ignoring case everywhere only widens the match.
+    fn escape(&mut self, at: usize, escape: &str) -> Option<usize> {
+        let rest = &self.text[at..];
+        let shared = rest.len().min(escape.len());
+        if !rest[..shared].eq_ignore_ascii_case(&escape.as_bytes()[..shared]) {
+            return None;
+        }
+        if shared < escape.len() {
+            self.cut_off = true;
+            return None;
+        }
+        Some(at + shared)
+    }
+
+    fn merge(&mut self) {
+        self.ends.sort_unstable();
+        self.ends.dedup();
+    }
 }
 
 /// Redacts a stream, including secrets split across writes.
@@ -349,7 +428,49 @@ mod tests {
         for value in ["%25".repeat(4), "\\n".repeat(4), "\\u0041".repeat(2)] {
             assert_eq!(clean(&[&value], &format!("a {value} b")), "a [redacted] b");
         }
+        // Here only some of the characters are escaped.
+        for (value, text) in [
+            (r#"aa%25bb"cc"#, r#"aa%25bb\"cc"#),
+            (r#"aa%25bb"cc"#, "aa%2525bb%22cc"),
+            (r#"a\\b"cccc"#, r"a\\b%22cccc"),
+            (r#"a\\b"cccc"#, r#"a\\\\b\"cccc"#),
+        ] {
+            assert_eq!(clean(&[value], &format!("a {text} b")), "a [redacted] b");
+        }
         assert_eq!(clean(&["aaaaaaaa"], "100% a \\u 50%"), "100% a \\u 50%");
+    }
+
+    #[test]
+    fn characters_outside_ascii_can_be_escaped() {
+        let value = "a\u{e4}\u{1f600}".repeat(2);
+        for text in [
+            value.clone(),
+            "a\\u00e4\\ud83d\\ude00".repeat(2),
+            "a\\u00E4\u{1f600}".repeat(2),
+            "a%C3%a4\\uD83D\\uDE00".repeat(2),
+            "a\u{e4}%F0%9F%98%80".repeat(2),
+        ] {
+            assert_eq!(clean(&[&value], &format!("a {text} b")), "a [redacted] b");
+        }
+        // Half of a pair is another character.
+        let half = "a\\u00e4\\ud83d".repeat(2);
+        assert_eq!(clean(&[&value], &format!("{half} b")), format!("{half} b"));
+        // Bytes that are not UTF-8 are found as is and percent-encoded.
+        let bytes = Secret::new([b"a\xfb".repeat(4), "\u{e4}".into()].concat()).unwrap();
+        for text in [
+            [b"a\xfb".repeat(4), b"\\u00e4".to_vec()].concat(),
+            [b"a%FB".repeat(4), b"%c3%a4".to_vec()].concat(),
+        ] {
+            assert_eq!(Redactor::new([&bytes]).redact(&text), MARKER.as_bytes());
+        }
+    }
+
+    #[test]
+    fn many_possible_readings_stay_fast() {
+        // Trying each reading separately would double the work at every step.
+        let value = "\\".repeat(64);
+        let text = format!("{}x", "\\".repeat(127));
+        assert_eq!(clean(&[&value], &text), "[redacted]x");
     }
 
     #[test]
@@ -400,14 +521,19 @@ mod tests {
             "////////",
             "%%%%%%%%",
             "\\\\\\\\\\\\\\\\",
+            r#"dd%25ee"ff"#,
+            r#"g\\h"iiii"#,
+            "j\u{e4}\u{1f600}kk",
         ]);
         let percent = "%25".repeat(8);
         let backslash = "\\u005c".repeat(8);
         let text = format!(
-            "x aaaabbbbcccc y bbbbcccc %2F/\\/\\u002f//%2f/ {percent} {backslash} aaa aaaab%6"
+            "x aaaabbbbcccc y bbbbcccc %2F/\\/\\u002f//%2f/ {percent} {backslash} {} aaa aaaab%6",
+            r#"dd%25ee\"ff g\\h%22iiii j\u00e4\ud83d\ude00kk j%c3%a4\uD83D\uDE00kk"#
         );
         let text = text.as_bytes();
-        let expected = b"x [redacted] y [redacted] [redacted] [redacted] [redacted] aaa [redacted]";
+        let expected = format!("x [redacted] y{} aaa [redacted]", " [redacted]".repeat(8));
+        let expected = expected.as_bytes();
         for size in 1..=text.len() {
             let mut writer = redactor.writer(vec![]);
             for piece in text.chunks(size) {

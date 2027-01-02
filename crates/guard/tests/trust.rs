@@ -169,6 +169,14 @@ fn refused_requests_never_reach_the_vault_in_any_mode() {
             (Request { author, ..PULL }, UnknownActor),
             (Request { actor, ..PULL }, UnknownActor),
             (Request { actor, ..PUSH }, UnknownActor),
+            // An author is optional for a push, but a given one must be a person.
+            (
+                Request {
+                    author: kind.or(Some("Mannequin")),
+                    ..PUSH
+                },
+                UnknownActor,
+            ),
             (
                 Request {
                     triggering_actor,
@@ -224,9 +232,12 @@ fn an_invalid_policy_is_refused_as_a_whole() {
         "https://a@b.test",
         "https://a..test",
         "https://-a.test",
+        "https://a-.test",
     ] {
         assert_eq!(Policy::new(origin, vec![]).unwrap_err(), InvalidOrigin);
     }
+    let error = Policy::new(ORIGIN, vec![allow(0, "team")]).unwrap_err();
+    assert_eq!(error, InvalidRepository);
     for domain in ["", "Team", "a/b", "..", "nul"] {
         let error = Policy::new(ORIGIN, vec![allow(7, domain)]).unwrap_err();
         assert_eq!(error, InvalidTrustDomain);
@@ -243,7 +254,7 @@ const NATIVE: Placement = Placement {
     toolchain: "1.90.0-x86_64-pc-windows-msvc",
 };
 
-fn place(repository: u64, domain: &str, placement: &Placement, registration: u64) -> Areas {
+fn place(repository: u64, domain: &str, placement: &Placement, work_number: u64) -> Areas {
     let policy = Policy::new(ORIGIN, vec![allow(repository, domain)]).unwrap();
     let request = Request {
         repository: Some(repository),
@@ -251,7 +262,7 @@ fn place(repository: u64, domain: &str, placement: &Placement, registration: u64
         ..PUSH
     };
     let admitted = evaluate(&policy, &request).unwrap();
-    areas(&admitted, placement, registration).unwrap()
+    areas(&admitted, placement, work_number).unwrap()
 }
 
 #[test]
@@ -314,6 +325,22 @@ fn a_cache_is_reused_only_when_the_whole_key_matches() {
     for outer in &paths {
         assert!(!paths.iter().any(|p| p != outer && p.starts_with(outer)));
     }
+}
+
+// The guide uses these lengths to recommend a root on Windows.
+#[test]
+fn the_longest_paths_have_the_documented_length() {
+    let label = "a".repeat(40);
+    let longest = Placement {
+        slot: &label,
+        destination: Native,
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        toolchain: &label,
+    };
+    let areas = place(u64::MAX, &label, &longest, u64::MAX);
+    assert_eq!(areas.work.as_os_str().len(), 193);
+    assert_eq!(areas.cache.as_os_str().len(), 173);
 }
 
 #[test]

@@ -30,13 +30,13 @@ pub struct Placement<'a> {
     pub toolchain: &'a str,
 }
 
-/// Relative directories for one registration.
+/// Relative directories for one worker.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Areas {
     /// Shared by later jobs only if every part of the key is equal.
     pub cache: PathBuf,
-    /// Used by one registration. The caller must create it and fail if it
-    /// already exists.
+    /// Used by one worker. The caller must create it and fail if it already
+    /// exists.
     pub work: PathBuf,
 }
 
@@ -60,10 +60,14 @@ impl std::error::Error for InvalidLabel {}
 
 /// Choose the directories for an admitted request. The repository and trust
 /// domain come from the policy, never from the request.
+///
+/// The caller picks `work_number` and never reuses it on the host. It is not
+/// GitHub's runner ID. GitHub assigns that ID in the same call that takes the
+/// work directory, so the directory must be chosen first.
 pub fn areas(
     admitted: &Admitted<'_>,
     placement: &Placement<'_>,
-    registration: u64,
+    work_number: u64,
 ) -> Result<Areas, InvalidLabel> {
     if !is_label(placement.slot) {
         return Err(InvalidLabel::Slot);
@@ -101,7 +105,7 @@ pub fn areas(
         cache: PathBuf::from("cache").join(&key),
         work: PathBuf::from("work")
             .join(&key)
-            .join(registration.to_string()),
+            .join(work_number.to_string()),
     })
 }
 

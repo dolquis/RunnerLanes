@@ -4,14 +4,14 @@
 //! registration material a worker receives. A registration token could add more
 //! runners, so this type refuses text that does not start like an encoded JSON object.
 //!
-//! The supervisor writes it to a launcher's standard input. The launcher sets
-//! it on the runner process only. The job can still read it there, because the
-//! runner and the job share an account.
+//! The supervisor writes it to a launcher's standard input. The launcher starts
+//! the runner process with it and keeps no copy in its own environment. The job
+//! can still read it there, because the runner and the job share an account.
 
 use crate::secrecy::Secret;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::process::Command;
+use std::process::{Child, Command};
 
 // Windows limits one variable to 32,767 characters.
 const MAX_LEN: usize = 30_000;
@@ -37,8 +37,12 @@ impl JitConfig {
     pub fn new(encoded: &str) -> Result<Self, NotJitConfig> {
         let body = encoded.trim_end_matches('=');
         let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/".contains(&b);
-        // Text that starts with `{` and a quote or white space begins like this.
-        let object = body.starts_with("ew") || body.starts_with("ey");
+        // `{` followed by a space or quote, or by a tab, line feed or return.
+        let object = matches!(
+            body.as_bytes(),
+            [b'e', b'y', b'A'..=b'D' | b'I'..=b'L', ..]
+                | [b'e', b'w', b'k'..=b'r' | b'0'..=b'3', ..]
+        );
         if encoded.len() > MAX_LEN
             || !encoded.len().is_multiple_of(4)
             || encoded.len() - body.len() > 2
@@ -50,7 +54,8 @@ impl JitConfig {
         Secret::new(encoded).map(Self).map_err(|_| NotJitConfig)
     }
 
-    /// The value to register with a redactor.
+    /// The value to register with a redactor. A redactor does not find the
+    /// decoded content, which includes the runner's own credentials.
     pub fn secret(&self) -> &Secret {
         &self.0
     }
@@ -72,11 +77,15 @@ impl JitConfig {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, NotJitConfig))
     }
 
-    /// Give the configuration to the runner process. Call this after
-    /// [`WorkerEnvironment::apply`](crate::environment::WorkerEnvironment::apply),
-    /// which clears earlier variables.
-    pub fn set_on(&self, runner: &mut Command) {
+    /// Start the runner process with the configuration in its environment.
+    /// Call [`WorkerEnvironment::apply`](crate::environment::WorkerEnvironment::apply)
+    /// on the command first, because it clears earlier variables.
+    ///
+    /// The command is consumed. On Unix its `Debug` output shows variables with
+    /// their values, so it must not remain after the configuration is set.
+    pub fn start(self, mut runner: Command) -> io::Result<Child> {
         // `new` accepts ASCII only, so the conversion cannot lose data.
         runner.env(VARIABLE, &*String::from_utf8_lossy(self.0.expose()));
+        runner.spawn()
     }
 }
