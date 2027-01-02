@@ -28,7 +28,7 @@ zizmor --offline .github/workflows/ci.yml
 ## 開発用の依存を準備する
 
 [開発用ワークスペース](../tools/dependencies/Cargo.toml) で次の表のライブラリをテスト用に宣言し、[専用のロックファイル](../tools/dependencies/Cargo.lock)で版を固定する。
-配分ライブラリと保護用ライブラリがあるルートのワークスペースには外部依存を加えない。
+配分・保護・経路選択のライブラリがあるルートのワークスペースには外部依存を加えない。
 通常のオフライン検証はこれまでどおりリポジトリのルートで行える。
 
 初回の取得にはネットワークが必要になる。
@@ -54,7 +54,8 @@ Windows と macOS ではトレイの識別子も作成する。画面表示や�
 
 [配分テスト](../crates/planner/tests/placement_oracle.rs)は小さな入力で実現可能な割り当てを列挙し、最大件数と配分結果を照合する。
 [模擬テスト](../tools/dependencies/tests/simulation.rs)はページ分割した架空の応答や取得失敗、同じ枠への同時要求を再現する。
-どちらも実際のランナーを登録しない。
+[経路選択のテスト](../tools/dependencies/tests/selector.rs)は、架空のランナー一覧を JSON から読み取り、経路選択ライブラリに渡す。
+いずれも実際のランナーを登録しない。
 
 [公開 CI](../.github/workflows/ci.yml)では次の検査も行う。
 
