@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 
 /// Time for one request.
 const REQUEST: Duration = Duration::from_secs(30);
-/// Time for a whole listing.
 const LISTING: Duration = Duration::from_secs(120);
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 100;
@@ -80,6 +79,8 @@ pub struct GitHub<V> {
     origin: String,
     names: BTreeMap<u64, RepositoryName>,
     vault: V,
+    /// Time for a whole listing.
+    listing: Duration,
 }
 
 impl<V: RegistrationVault> GitHub<V> {
@@ -99,6 +100,7 @@ impl<V: RegistrationVault> GitHub<V> {
             origin: origin.to_owned(),
             names,
             vault,
+            listing: LISTING,
         })
     }
 
@@ -224,8 +226,8 @@ fn unavailable(problem: Problem) -> Unavailable {
 }
 
 fn label_error(problem: Problem) -> LabelError {
-    match problem.cause {
-        Cause::Status(404 | 422) => LabelError::Refused,
+    match problem.settled() {
+        Some(404 | 422) => LabelError::Refused,
         _ => LabelError::Unavailable(unavailable(problem)),
     }
 }
@@ -234,14 +236,13 @@ fn label_error(problem: Problem) -> LabelError {
 /// of these statuses says that it created nothing. After any of them, the
 /// supervisor lists the registrations before it tries another name.
 fn register_error(problem: Problem) -> RegisterError {
+    let retry_after = problem.retry_after;
     match problem.cause {
-        Cause::Status(409) => RegisterError::NameTaken,
-        Cause::NotSent | Cause::Status(300..=399 | 401 | 403 | 404 | 422 | 429) => {
-            RegisterError::NotCreated {
-                retry_after: problem.retry_after,
-            }
+        Cause::Status(409) if retry_after.is_none() => RegisterError::NameTaken,
+        Cause::NotSent | Cause::Status(300..=399 | 401 | 403 | 404 | 409 | 422 | 429) => {
+            RegisterError::NotCreated { retry_after }
         }
-        Cause::Unknown | Cause::Status(_) => RegisterError::Uncertain,
+        Cause::Unknown | Cause::Status(_) => RegisterError::Uncertain { retry_after },
     }
 }
 
@@ -253,13 +254,16 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
     fn repository(&mut self, listed: &Listed<'_>) -> Result<Repository, Unavailable> {
         let target = self.target(listed).map_err(unavailable)?;
         let answer: RepositoryAnswer = target.get("", MAX_ANSWER, REQUEST).map_err(unavailable)?;
-        // Both fields have to agree that the repository is private.
-        let contradicts =
-            |visibility: &String| answer.private != Some(visibility.as_str() != "public");
+        // Both fields have to agree, and no other word is passed on.
+        let known = |word: &String| match word.as_str() {
+            "private" | "internal" => answer.private == Some(true),
+            "public" => answer.private == Some(false),
+            _ => false,
+        };
         Ok(Repository {
             api_origin: self.origin.clone(),
             id: answer.id,
-            visibility: answer.visibility.filter(|word| !contradicts(word)),
+            visibility: answer.visibility.filter(known),
         })
     }
 
@@ -283,12 +287,12 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
             REQUEST,
         );
         // From here on, a registration may exist.
-        let answer: RegistrationAnswer = serde_json::from_slice(&answer.map_err(register_error)?)
-            .map_err(|_| RegisterError::Uncertain)?;
-        let config =
-            JitConfig::new(&answer.encoded_jit_config).map_err(|_| RegisterError::Uncertain)?;
+        let uncertain = RegisterError::Uncertain { retry_after: None };
+        let answer: RegistrationAnswer =
+            serde_json::from_slice(&answer.map_err(register_error)?).map_err(|_| uncertain)?;
+        let config = JitConfig::new(&answer.encoded_jit_config).map_err(|_| uncertain)?;
         if answer.runner.id == 0 || answer.runner.name != work.runner_name {
-            return Err(RegisterError::Uncertain);
+            return Err(uncertain);
         }
         Ok((answer.runner.id, config))
     }
@@ -312,7 +316,7 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
         let path = format!("/actions/runners/{runner}");
         match target.get::<RunnerAnswer>(&path, MAX_ANSWER, REQUEST) {
             Ok(answer) => Ok(Some(answer.into())),
-            Err(problem) if problem.cause == Cause::Status(404) => Ok(None),
+            Err(problem) if problem.settled() == Some(404) => Ok(None),
             Err(problem) => Err(unavailable(problem)),
         }
     }
@@ -325,10 +329,7 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
         let (mut runners, mut ids) = (Vec::new(), BTreeSet::new());
         let mut total = None;
         for page in 1..=MAX_PAGES {
-            let left = LISTING.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                break;
-            }
+            let left = self.listing.saturating_sub(start.elapsed());
             let path = format!("/actions/runners?per_page={PAGE_SIZE}&page={page}");
             let answer: PageAnswer = target
                 .get(&path, MAX_PAGE, REQUEST.min(left))
@@ -339,7 +340,7 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
             let unique = runners[runners.len() - count..]
                 .iter()
                 .all(|runner| ids.insert(runner.id));
-            if !unique || total != answer.total_count || runners.len() > total {
+            if !unique || total != answer.total_count {
                 return Err(incomplete);
             }
             if runners.len() == total {
@@ -363,7 +364,7 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
         let path = format!("/actions/runners/{runner}/labels/{label}");
         match target.send(Method::DELETE, &path, None, (200, 0), REQUEST) {
             Ok(_) => Ok(()),
-            Err(problem) if problem.cause == Cause::Status(404) => Ok(()),
+            Err(problem) if problem.settled() == Some(404) => Ok(()),
             Err(problem) => Err(label_error(problem)),
         }
     }
@@ -374,9 +375,9 @@ impl<V: RegistrationVault> Registrar for GitHub<V> {
         let path = format!("/actions/runners/{runner}");
         match target.send(Method::DELETE, &path, None, (204, 0), REQUEST) {
             Ok(_) => Ok(Removal::Accepted),
-            Err(problem) => match problem.cause {
-                Cause::Status(404) => Ok(Removal::Accepted),
-                Cause::Status(422) => Ok(Removal::Refused),
+            Err(problem) => match problem.settled() {
+                Some(404) => Ok(Removal::Accepted),
+                Some(422) => Ok(Removal::Refused),
                 _ => Err(unavailable(problem)),
             },
         }

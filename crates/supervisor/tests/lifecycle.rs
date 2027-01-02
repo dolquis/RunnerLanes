@@ -1304,6 +1304,18 @@ fn a_change_of_the_state_keeps_the_wait_that_github_asked_for() {
     no_call_before(&mut rig, end);
     rig.until_state(State::Accepting);
 
+    // The answer to the registration is lost.
+    let mut rig = resumed("wait-register");
+    rig.world.with(|w| {
+        w.lose_answer = true;
+        w.retry_after = Some(secs(900));
+    });
+    rig.until("lost", |rig| rig.world.count("register") == 1);
+    let end = now(&rig) + 900;
+    no_call_before(&mut rig, end);
+    rig.world.with(|w| w.runners.clear());
+    rig.until_state(State::Accepting);
+
     // The worker ends after the supervisor gave up on the label.
     let (mut rig, end) = refused("wait-open", "open");
     no_call_before(&mut rig, end);

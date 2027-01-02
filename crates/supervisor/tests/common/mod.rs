@@ -421,8 +421,9 @@ impl Registrar for World {
         assert_eq!(listed.repository(), work.profile.repository());
         self.call("register", |w| {
             assert_eq!(w.visibility, Some("private"), "registered in public");
+            let retry_after = w.retry_after;
             if w.offline {
-                return Err(RegisterError::Uncertain);
+                return Err(RegisterError::Uncertain { retry_after });
             }
             if let Some(error) = w.register.pop_front() {
                 return Err(error);
@@ -446,7 +447,7 @@ impl Registrar for World {
                 },
             );
             if std::mem::take(&mut w.lose_answer) {
-                return Err(RegisterError::Uncertain);
+                return Err(RegisterError::Uncertain { retry_after });
             }
             Ok((if w.zero_id { 0 } else { id }, jit()))
         })

@@ -1,4 +1,5 @@
-//! An HTTP server for one test. Each connection carries one request.
+//! An HTTP server for one test. It offers to keep each connection, but answers
+//! only one request on it. A client that uses it again gets no answer.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -65,6 +66,12 @@ impl Reply {
         self
     }
 
+    /// Add spaces, which do not change the meaning of the body.
+    pub fn pad(mut self, spaces: usize) -> Self {
+        self.body.resize(self.body.len() + spaces, b' ');
+        self
+    }
+
     pub fn cut(mut self) -> Self {
         self.cut = true;
         self
@@ -84,7 +91,7 @@ impl Reply {
             let length = self.body.len() + usize::from(self.cut);
             write!(stream, "content-length: {length}\r\n")?;
         }
-        write!(stream, "connection: close\r\n\r\n")?;
+        write!(stream, "\r\n")?;
         if self.pace.is_zero() {
             return stream.write_all(&self.body);
         }
@@ -111,6 +118,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let (log, stopped) = (requests.clone(), stop.clone());
         let thread = thread::spawn(move || {
+            let mut kept = Vec::new();
             for stream in listener.incoming() {
                 if stopped.load(Ordering::SeqCst) {
                     return;
@@ -120,7 +128,11 @@ impl Server {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 if let Ok(request) = read(&stream) {
                     log.lock().unwrap().push(request.clone());
-                    let _ = answer(&request).write(&mut stream);
+                    let reply = answer(&request);
+                    let complete = reply.status.is_some() && !reply.cut;
+                    if reply.write(&mut stream).is_ok() && complete {
+                        kept.push(stream);
+                    }
                 }
             }
         });

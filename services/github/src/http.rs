@@ -34,6 +34,17 @@ pub struct Problem {
     pub retry_after: Option<Duration>,
 }
 
+impl Problem {
+    /// The status of an answer that settles the request. One that asks for a wait
+    /// is about the number of requests.
+    pub fn settled(&self) -> Option<u16> {
+        match self.cause {
+            Cause::Status(status) if self.retry_after.is_none() => Some(status),
+            _ => None,
+        }
+    }
+}
+
 impl From<Cause> for Problem {
     fn from(cause: Cause) -> Self {
         Self {
@@ -232,6 +243,14 @@ mod tests {
         ] {
             assert_eq!(seconds(date), expected, "{date}");
         }
+    }
+
+    #[test]
+    fn the_credential_has_no_debug_output() {
+        let credential = Secret::new("a".repeat(40)).unwrap();
+        let value = bearer(&credential).unwrap();
+        assert!(value.as_bytes().ends_with(&[b'a'; 40]));
+        assert_eq!(format!("{value:?}"), "Sensitive");
     }
 
     #[test]

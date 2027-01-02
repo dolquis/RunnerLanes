@@ -907,7 +907,8 @@ impl Machine {
                 self.live.undelivered = true;
                 return;
             }
-            Ok(_) | Err(RegisterError::Uncertain) => {}
+            Ok(_) => {}
+            Err(RegisterError::Uncertain { retry_after }) => self.wait(retry_after, now),
             Err(RegisterError::NameTaken) => work.claim = Claim::None,
             Err(RegisterError::NotCreated { retry_after }) => {
                 work.claim = Claim::None;

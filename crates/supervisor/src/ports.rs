@@ -28,7 +28,7 @@ pub enum RegisterError {
     /// A runner with this name exists. It is never replaced.
     NameTaken,
     /// No usable answer arrived. The registration may exist.
-    Uncertain,
+    Uncertain { retry_after: Option<Duration> },
 }
 
 /// A registration as GitHub reports it.

@@ -178,7 +178,7 @@ impl Operation {
         let wait = retry_after.map(Duration::from_secs);
         let unavailable = format!("Unavailable {{ retry_after: {wait:?} }}");
         match self {
-            Register => "Err(Uncertain)".into(),
+            Register => format!("Err(Uncertain {{ retry_after: {wait:?} }})"),
             Open | Close => format!("Err(Unavailable({unavailable}))"),
             _ => format!("Err({unavailable})"),
         }
@@ -288,12 +288,16 @@ fn every_refusal_has_one_meaning() {
 #[test]
 fn a_requested_wait_is_passed_on() {
     for operation in ALL {
-        for (status, name, value, wait) in [
-            (429, "retry-after", "90", 90),
-            (503, "retry-after", "90", 90),
-            (403, "retry-after", "99999999", 24 * 60 * 60),
+        // An answer that settles the request in other cases does not do so here.
+        for (status, value, wait) in [
+            (404, "90", 90),
+            (409, "90", 90),
+            (422, "90", 90),
+            (429, "90", 90),
+            (503, "90", 90),
+            (403, "99999999", 24 * 60 * 60),
         ] {
-            let reply = Reply::empty(status).header(name, value);
+            let reply = Reply::empty(status).header("retry-after", value);
             let expected = if status == 503 {
                 operation.unknown(Some(wait))
             } else {
@@ -384,6 +388,8 @@ fn a_private_repository_needs_two_matching_fields() {
         (json!(true), json!("public"), None),
         (json!(null), json!("private"), None),
         (json!(true), json!(null), None),
+        (json!(true), json!("Private"), None),
+        (json!(true), json!("a word from the answer"), None),
     ] {
         let body = json!({ "id": ID, "private": private, "visibility": visibility });
         let server = answering(Repository, Reply::json(200, body));
@@ -393,6 +399,36 @@ fn a_private_repository_needs_two_matching_fields() {
             "{result}"
         );
     }
+}
+
+#[test]
+fn an_answer_has_a_largest_size() {
+    for (spaces, accepted) in [(0, true), (MAX_ANSWER, false)] {
+        let server = answering(Repository, Reply::json(200, repository()).pad(spaces));
+        let result = Repository.run(&mut client(&server));
+        assert_eq!(result != Repository.unknown(None), accepted, "{spaces}");
+    }
+}
+
+#[test]
+fn a_listing_has_a_limit_for_all_pages() {
+    // Each page alone is fast enough.
+    let server = Server::new(|request| {
+        if request.path == REPOSITORY {
+            return Reply::json(200, repository());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (_, page) = request.path.split_once("&page=").unwrap();
+        let first = page.parse::<u64>().unwrap() * 100;
+        let runners: Vec<Value> = (first..first + 100).map(runner).collect();
+        Reply::json(200, json!({ "total_count": 10_000, "runners": runners }))
+    });
+    let mut client = client(&server);
+    client.listing = Duration::from_millis(600);
+    let start = Instant::now();
+    assert_eq!(List.run(&mut client), List.unknown(None));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(server.requests().len() < 10);
 }
 
 /// Answer a listing with these pages.
@@ -444,6 +480,10 @@ fn a_listing_is_complete_or_an_error() {
         // One moved to the next page, and another one is missing.
         vec![(101, ids(1, 100)), (101, ids(100, 100))],
         vec![(2, vec![1, 1])],
+        vec![(200, ids(1, 100)), (201, ids(101, 200))],
+        vec![(50, ids(1, 100))],
+        // The first page is not full, so the pages do not belong together.
+        vec![(100, ids(1, 50)), (100, ids(51, 100))],
         // More pages than the limit.
         (0..=MAX_PAGES as u64)
             .map(|page| (10_001, ids(page * 100 + 1, page * 100 + 100)))
@@ -948,9 +988,10 @@ fn the_supervisor_runs_a_slot_through_this_client() {
 }
 
 #[test]
-fn no_refusal_leads_to_a_second_runner_or_an_early_return() {
+fn no_refusal_leads_to_a_second_runner() {
     for status in [404, 409, 422, 500] {
-        // GitHub refused, although a runner with the name exists.
+        // GitHub refused, although a runner with the name exists. Nothing got its
+        // configuration. The next listing shows it and blocks the slot.
         let mut rig = Rig::new("exists");
         rig.machine
             .facts(|facts| facts.register = Some((status, true)));
@@ -981,7 +1022,7 @@ fn no_refusal_leads_to_a_second_runner_or_an_early_return() {
         assert_eq!(name, "rl-slot-a-2");
     }
 
-    // A removal is refused while the runner exists.
+    // The slot stays occupied while the runner exists.
     for status in [204, 403, 404, 409, 422, 500] {
         let mut rig = Rig::new("kept");
         rig.until(State::Accepting);
