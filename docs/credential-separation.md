@@ -16,7 +16,7 @@ Account names such as `rl-manage` are synthetic. An administrator or root user o
 
 GitHub separates these rights. Listing repository runners needs the `Administration` permission at read level. Creating a just-in-time configuration, creating a registration or removal token, and deleting a runner need write level ([permission table](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)). Use two credentials. Read level still covers other administrative settings, so limit the selector's credential to the repositories it serves.
 
-GitHub [withholds Actions secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) from fork pull requests and treats Dependabot pull requests the same way. [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions) are a separate store. Never put a RunnerLanes credential there. These defaults do not replace the [trust checks](#implemented-checks). The selector checks the whole request before any credential is read. The supervisor has no request yet. It compares the destination with the policy, reads its credential and then checks that the repository is private.
+GitHub [withholds Actions secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) from fork pull requests and treats Dependabot pull requests the same way. [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions) are a separate store. Never put a RunnerLanes credential there. These defaults do not replace the [trust checks](#implemented-checks). The selector checks the whole request before it reads its inventory credential. Until then, it looks up facts with the job's own token only. The supervisor has no request yet. It compares the destination with the policy, reads its credential and then checks that the repository is private.
 
 ## What a job can always read
 
@@ -28,7 +28,7 @@ The official runner and the job's steps share one account. The runner writes `.r
 
 ## Implemented checks
 
-The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. The [selector library](selector.md) calls its trust module. The [supervisor library](host-supervisor.md) compares every destination with the policy, checks the repository before each registration and hands over the configuration. No running service uses either one yet.
+The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. The [selector library](selector.md) calls its trust module, and the program of the selector workflow does so before it reads the inventory token. The [supervisor library](host-supervisor.md) compares every destination with the policy, checks the repository before each registration and hands over the configuration. The workflow is tested with synthetic data only, and no running service uses the supervisor library yet.
 
 | Module | What it decides | What the caller must do |
 | --- | --- | --- |

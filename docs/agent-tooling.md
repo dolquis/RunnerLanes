@@ -116,7 +116,8 @@ python3 -B scripts/vendor_agents.py --policy "$EXPORT_POLICY" --preview
 
 ## 変更を公開する前に
 
-実行規則は `main` への直接 push や強制 push の代表的な書き方を禁止し、PR の作成や変更には確認を求める。
+実行規則は `main` への直接 push や強制 push の代表的な書き方を禁止する。
+Codex はトピックブランチの push と PR の作成、変更、マージでも確認を求める。Claude Code では、利用者の設定と権限モードに従う。
 コマンドの接頭辞だけでは、別名やオプションの順序が違う呼び出しをすべて判定できない。
 送信先、比較範囲、公開権限を個別に確認し、機器の識別子、資格情報、個人用の設定を差分に含めない。
 [公開 CI の安全方針](../SECURITY.md)に沿って、公開 PR は GitHub-hosted ランナーで検証する。

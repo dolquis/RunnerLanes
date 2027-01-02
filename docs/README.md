@@ -4,7 +4,7 @@
 | --- | --- |
 | Placement rules and proposed integrations | [Architecture](architecture.md) |
 | Proposed CLI, host service, authorization and recovery | [Control plane](control-plane.md) |
-| Hosted selector library, modes and limits | [Selector](selector.md) |
+| Hosted selector workflow, setup, modes and limits | [Selector](selector.md) |
 | Host supervisor library, slot ownership and recovery | [Host supervisor](host-supervisor.md) |
 | Trust checks, accounts, vaults and credential recovery | [Account separation](credential-separation.md) |
 | Rationale and trade-offs | [Architecture decisions](decisions.md) |

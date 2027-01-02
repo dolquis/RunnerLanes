@@ -16,6 +16,8 @@ Changes to the [guard library](docs/credential-separation.md#implemented-checks)
 
 Changes to the [selector library](docs/selector.md) need a synthetic listing and the expected reason. Cover automatic and local-only mode, and keep the time limits under test.
 
+Changes to the [selector workflow](docs/selector.md#how-the-token-is-protected) or its program also need the synthetic API. On Linux with `curl`, `jq`, `openssl` and `python3`, run `cargo test --locked --offline -p runnerlanes-selector --bin runnerlanes-select -- --include-ignored`. Never send a test request to the real service.
+
 Changes to the [supervisor library](docs/host-supervisor.md) need a synthetic case for the normal path and for a crash. The crash tests stop the supervisor before and after every action. Never let a test touch a real runner, its directory or its processes.
 
 The [placement tests](crates/planner/tests/placement_oracle.rs) compare the planner with exhaustive search. The [simulation tests](tools/dependencies/tests/simulation.rs) exercise a test-only runner model and mock API in a separate workspace. See [dependency preparation](docs/development-tools.ja.md) before running those tests offline.
