@@ -146,6 +146,15 @@ fn a_contradiction_proves_nothing() {
             jobs: &[JOB, JOB],
             ..LATE
         },
+        Lookup {
+            conclusion: Some("failure"),
+            ..LATE
+        },
+        Lookup {
+            conclusion: Some("success"),
+            jobs: &[],
+            ..LATE
+        },
     ] {
         assert_eq!(judge(lookup), Verdict::Unknown, "{lookup:?}");
     }
@@ -164,6 +173,19 @@ fn a_started_job_is_not_hidden_by_what_happened_to_its_run() {
         ..LATE
     };
     assert_eq!(judge(changed), Verdict::Canceled);
+    // Before the limit as well
+    let soon = Lookup {
+        at: JOB.created_at,
+        ..changed
+    };
+    assert_eq!(judge(soon), Verdict::Canceled);
+    assert_eq!(
+        judge(Lookup {
+            conclusion: None,
+            ..soon
+        }),
+        Verdict::Superseded
+    );
     assert_eq!(
         judge(Lookup {
             jobs: &started,

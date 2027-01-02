@@ -15,7 +15,7 @@ inputs:
     description: IDs of other jobs that must succeed, separated by spaces
     default: ''
   unneeded:
-    description: IDs of checks that this run may skip, separated by spaces
+    description: IDs of checks and other jobs that this run may skip, separated by spaces
     default: ''
   select:
     description: ID of the job that selects the routes

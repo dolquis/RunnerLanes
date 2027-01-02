@@ -288,13 +288,25 @@ fn a_split_with_a_gap_or_a_repeat_fails() {
 fn only_a_declared_check_may_be_skipped() {
     let skipped = r#""linux":{"result":"skipped","outputs":{}}"#;
     let no_tests = r#""tests":{"result":"skipped","outputs":{}}"#;
+    let package = r#""package":{"result":"skipped","outputs":{}}"#;
     let one_part = r#""tests":{"result":"success","outputs":{"t-1":"1"}}"#;
     for (unneeded, changed, verdict) in [
         ("linux", &[skipped][..], &["passed"][..]),
         ("linux", &[], &["passed"]),
         ("t-1", &[skipped], &["linux: skipped"]),
-        ("t-1 t-2", &[no_tests], &["passed"]),
-        ("t-2", &[no_tests], &["t-1: did not run"]),
+        // Only the job in `hosted` is left, as for a change to documents.
+        ("linux t-1 t-2 tests", &[skipped, no_tests], &["passed"]),
+        ("t-1 t-2 tests", &[no_tests], &["passed"]),
+        ("t-1 t-2", &[no_tests], &["tests: skipped"]),
+        (
+            "tests",
+            &[no_tests],
+            &["t-1: did not run", "t-2: did not run"],
+        ),
+        // A job that the caller forgot to list is not hidden by the others.
+        ("t-1 t-2 tests", &[no_tests, package], &["package: skipped"]),
+        ("lint", &[r#""lint":{"result":"skipped"}"#], &["passed"]),
+        ("t-2 tests", &[no_tests], &["t-1: did not run"]),
         (
             "linux",
             &[skipped, no_tests],

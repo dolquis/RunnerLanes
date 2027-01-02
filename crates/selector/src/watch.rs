@@ -106,8 +106,11 @@ impl Watched<'_> {
             Some(("waiting" | "pending" | "requested", None)) | None => false,
             Some(_) => return Verdict::Unknown,
         };
-        if now.conclusion == Some("cancelled") {
-            return Verdict::Canceled;
+        match now.conclusion {
+            None => {}
+            Some("cancelled") => return Verdict::Canceled,
+            // A run cannot end while one of its jobs has not started.
+            Some(_) => return Verdict::Unknown,
         }
         if now.latest_head.is_some_and(|latest| latest != self.head) {
             return Verdict::Superseded;

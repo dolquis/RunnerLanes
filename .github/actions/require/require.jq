@@ -31,7 +31,6 @@ def shown: if test("\\A[A-Za-z0-9._-]{1,64}\\z") then . else "?" end;
       end
   ] as $jobs
 | [$jobs[].covers[]] as $covered
-| ($unneeded - $covered) as $absent
 | [
     (if $needs | has($select) | not then "\($select): is not in needs" else empty end),
     (if ($selection.failure // "") != "" then "\($select): failed with \($selection.failure | shown)"
@@ -44,14 +43,15 @@ def shown: if test("\\A[A-Za-z0-9._-]{1,64}\\z") then . else "?" end;
     (if $checks == [] then "the configuration has no checks" else empty end),
     (if $expected == [] then "no check is needed" else empty end),
     ($all | repeated[] | "\(shown): is listed twice"),
-    ($unneeded - $all | .[] | "\(shown): is not needed, but is not a check either"),
+    ($unneeded - $all - [$jobs[] | select(.split).job] | .[]
+      | "\(shown): is not needed, but is not a check either"),
     ($jobs[]
       | if .result == "success" then
           (if .split and .covers == [] then "\(.job): is neither a check nor a split with a result"
            elif .split and (.whole | not) then "\(.job): has repeated or lost parts"
            else empty end)
-        elif .result == "skipped" and .covers - $unneeded == []
-          and (.split | not or $absent != []) then empty
+        # A skipped split covers nothing, so its own ID has to be declared.
+        elif .result == "skipped" and [.job] - $unneeded == [] then empty
         else "\(.job): \(.result | shown)" end),
     ($covered | repeated[] | "\(shown): ran twice"),
     ($covered - $all | .[] | "\(shown): ran, but is not in the configuration"),
