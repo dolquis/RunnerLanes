@@ -2,7 +2,7 @@
 //!
 //! The configuration registers one runner for at most one job. It is the only
 //! registration material a worker receives. A registration token could add more
-//! runners, so this type refuses anything that is not an encoded JSON object.
+//! runners, so this type refuses text that does not start like an encoded JSON object.
 //!
 //! The supervisor writes it to a launcher's standard input. The launcher sets
 //! it on the runner process only. The job can still read it there, because the
@@ -17,7 +17,7 @@ use std::process::Command;
 const MAX_LEN: usize = 30_000;
 const VARIABLE: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 
-/// The text is not a base64-encoded JSON object of acceptable size.
+/// The text does not look like a base64-encoded JSON object, or is too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotJitConfig;
 
@@ -37,8 +37,8 @@ impl JitConfig {
     pub fn new(encoded: &str) -> Result<Self, NotJitConfig> {
         let body = encoded.trim_end_matches('=');
         let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/".contains(&b);
-        // Any encoding of text that starts with `{` begins with these.
-        let object = ["ew", "ex", "ey", "ez"].iter().any(|p| body.starts_with(p));
+        // Text that starts with `{` and a quote or white space begins like this.
+        let object = body.starts_with("ew") || body.starts_with("ey");
         if encoded.len() > MAX_LEN
             || encoded.len() % 4 != 0
             || encoded.len() - body.len() > 2

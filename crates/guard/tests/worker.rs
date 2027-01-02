@@ -95,6 +95,7 @@ fn child_process() {
                 out.write_all(piece).unwrap();
                 out.flush().unwrap();
             }
+            io::stderr().write_all(&text).unwrap();
             // Leave before the test harness can write after the value.
             std::process::exit(if role == "cut" { 3 } else { 0 });
         }
@@ -137,7 +138,16 @@ fn the_configuration_travels_on_standard_input_only() {
 #[test]
 fn other_registration_material_is_refused() {
     let long = "ey".repeat(20_000);
-    for text in ["", "ey", &"A".repeat(32), "eyJJJJJJJJ", "ey-_JJJJ", &long] {
+    for text in [
+        "",
+        "ey",
+        &"A".repeat(32),
+        "eyJJJJJJJJ",
+        "ey-_JJJJ",
+        "exJJJJJJ",
+        "ezJJJJJJ",
+        &long,
+    ] {
         assert!(JitConfig::new(text).is_err());
         assert!(JitConfig::receive(text.as_bytes()).is_err());
     }
@@ -175,7 +185,14 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
     let redactor = Redactor::new([&management, config.secret()]);
     let mut command = match path {
         Path::Normal => child("echo", &redactor),
-        Path::StartFailure => Command::new("synthetic-runner-that-does-not-exist"),
+        Path::StartFailure => {
+            let mut command = Command::new("synthetic-runner-that-does-not-exist");
+            let rules = [("LANG", Fixed("C"))];
+            let rules = Allowlist::new(here(), Destination::Native, &rules).unwrap();
+            rules.build([], &redactor).unwrap().apply(&mut command);
+            config.set_on(&mut command);
+            command
+        }
         Path::Disconnect => child("cut", &redactor),
     };
 
@@ -193,7 +210,14 @@ fn run(path: Path) -> (Outputs, Redactor, &'static str) {
         }
         Ok(mut process) => {
             config.send(process.stdin.take().unwrap()).unwrap();
-            io::copy(&mut process.stdout.take().unwrap(), &mut log).unwrap();
+            // Each stream can stop inside a secret, so each has its own writer.
+            let mut stdout = redactor.writer(vec![]);
+            let mut stderr = redactor.writer(vec![]);
+            io::copy(&mut process.stdout.take().unwrap(), &mut stdout).unwrap();
+            io::copy(&mut process.stderr.take().unwrap(), &mut stderr).unwrap();
+            for stream in [stdout, stderr] {
+                log.write_all(&stream.finish().unwrap()).unwrap();
+            }
             if process.wait().unwrap().success() {
                 "completed"
             } else {
@@ -279,6 +303,8 @@ fn unsafe_rules_are_refused_by_position() {
         (Os::Linux, Native, "MY_KEY_ID", Inherit, ManagementName),
         (Os::Windows, Native, "Path", Inherit, MustBeFixed),
         (Os::MacOs, Native, "HOME", Inherit, MustBeFixed),
+        (Os::Linux, Native, "XDG_ANY", Inherit, MustBeFixed),
+        (Os::Linux, Native, "CARGO_HOME", Inherit, MustBeFixed),
         (Os::Linux, Guest, "LANG", Inherit, InheritedByGuest),
         (Os::Linux, Native, "LANG", Fixed("a\0b"), InvalidValue),
     ] {

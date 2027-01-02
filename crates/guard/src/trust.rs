@@ -179,8 +179,9 @@ pub fn evaluate<'a>(policy: &'a Policy, request: &Request<'_>) -> Result<Admitte
 
 /// Storage for the management credential.
 ///
-/// Reading needs an [`Admitted`] value, so an implementation cannot be called
-/// for a request that was refused or never evaluated.
+/// Reading needs an [`Admitted`] value, so it cannot happen before some request
+/// for the repository was accepted. The value is not tied to one request. Call
+/// [`open_credential`] for each request and do not keep the result for another.
 pub trait Vault {
     type Error;
 

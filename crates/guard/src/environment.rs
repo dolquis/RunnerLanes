@@ -1,8 +1,9 @@
 //! Allowlist for the variables that reach a worker.
 //!
-//! Nothing is passed on unless a rule names it. Checks on names catch mistakes
-//! in the policy. They cannot recognize a credential stored under a harmless
-//! name unless its value is registered with the [`Redactor`].
+//! Nothing is passed on unless a rule names it. Checks on names catch common
+//! mistakes in the policy. They cannot recognize every path of the management
+//! account, or a credential stored under a harmless name unless its value is
+//! registered with the [`Redactor`].
 
 use crate::secrecy::Redactor;
 use crate::{Destination, Os};
@@ -74,7 +75,7 @@ impl<'a> Allowlist<'a> {
                 Problem::ManagementName
             } else if inherits && destination == Destination::Guest {
                 Problem::InheritedByGuest
-            } else if inherits && ACCOUNT_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            } else if inherits && is_account(name) {
                 Problem::MustBeFixed
             } else if matches!(source, Source::Fixed(value) if value.contains('\0')) {
                 Problem::InvalidValue
@@ -151,7 +152,7 @@ impl fmt::Debug for WorkerEnvironment {
     }
 }
 
-// These point at the management account's files, tools or identity.
+// Common names for the management account's files, tools or identity.
 const ACCOUNT_NAMES: &[&str] = &[
     "PATH",
     "HOME",
@@ -166,7 +167,15 @@ const ACCOUNT_NAMES: &[&str] = &[
     "HOMEPATH",
     "APPDATA",
     "LOCALAPPDATA",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
 ];
+
+fn is_account(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ACCOUNT_NAMES.contains(&name.as_str()) || name.starts_with("XDG_") || name.ends_with("_HOME")
+}
 
 fn is_valid(name: &str) -> bool {
     // Windows defines names such as ProgramFiles(x86).

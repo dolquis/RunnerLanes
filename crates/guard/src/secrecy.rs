@@ -3,12 +3,13 @@
 //! Redaction is a second line of defense. Replies and diagnostics should carry
 //! bounded reason codes, so that no free text needs cleaning in the first place.
 //!
-//! A registered value is found as is, in base64 (standard and URL-safe, at any
-//! alignment), percent-encoded and JSON-escaped. Each line of a multi-line value
-//! is also matched alone. Other forms pass through: hexadecimal, UTF-16, wrapped
-//! base64, compressed, encrypted or hashed data, and fragments of a value. Up to
-//! one base64 character on each side of a match can remain. Process memory is
-//! not cleared, so a memory dump can still contain secrets.
+//! A registered value is found as is and in base64 (standard and URL-safe, at any
+//! alignment). In both forms, any character may be percent-encoded or
+//! JSON-escaped. Each line of a multi-line value is also matched alone. Other
+//! forms pass through: hexadecimal, UTF-16, wrapped base64, repeated escaping,
+//! compressed, encrypted or hashed data, and fragments of a value. Up to one
+//! base64 character on each side of a match can remain. Process memory is not
+//! cleared, so a memory dump can still contain secrets.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -69,7 +70,6 @@ pub struct Leak<'a> {
 /// `Debug` implementation.
 pub struct Redactor {
     patterns: Vec<Vec<u8>>,
-    longest: usize,
 }
 
 impl Redactor {
@@ -83,11 +83,9 @@ impl Redactor {
                 }
             }
         }
-        // Longest first, so the first match at a position covers the most text.
-        patterns.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        patterns.sort();
         patterns.dedup();
-        let longest = patterns.first().map_or(0, Vec::len);
-        Self { patterns, longest }
+        Self { patterns }
     }
 
     /// Replace every secret in a complete text.
@@ -96,7 +94,7 @@ impl Redactor {
             buffer: text.to_vec(),
             ..Pending::default()
         };
-        state.finish(self)
+        state.take(self, true)
     }
 
     /// Wrap an output that receives text in arbitrary pieces.
@@ -117,24 +115,76 @@ impl Redactor {
     }
 
     pub(crate) fn find(&self, text: &[u8]) -> Option<usize> {
-        (0..text.len()).find(|&start| self.match_len(&text[start..]).is_some())
+        (0..text.len()).find(|&start| self.look(&text[start..]).len > 0)
     }
 
-    fn match_len(&self, text: &[u8]) -> Option<usize> {
-        self.patterns
-            .iter()
-            .find(|pattern| text.starts_with(pattern))
-            .map(Vec::len)
+    // Describe the secrets that start at the beginning of the text.
+    fn look(&self, text: &[u8]) -> Found {
+        let mut found = Found::default();
+        for pattern in &self.patterns {
+            // A value can itself look like an escape, so try it unchanged too.
+            if text.starts_with(pattern) {
+                found.len = found.len.max(pattern.len());
+            } else if pattern.starts_with(text) {
+                found.cut_off = true;
+            }
+            match escaped_len(pattern, text) {
+                Some(Ok(len)) => found.len = found.len.max(len),
+                Some(Err(CutOff)) => found.cut_off = true,
+                None => {}
+            }
+        }
+        found
     }
+}
 
-    fn is_fragment(&self, tail: &[u8]) -> bool {
-        tail.len() >= MIN_FRAGMENT && self.patterns.iter().any(|p| p.starts_with(tail))
+#[derive(Default)]
+struct Found {
+    // Length of the longest complete secret, or zero.
+    len: usize,
+    // More text could complete a longer secret.
+    cut_off: bool,
+}
+
+struct CutOff;
+
+// Length of the text that spells the pattern, with any character escaped.
+fn escaped_len(pattern: &[u8], text: &[u8]) -> Option<Result<usize, CutOff>> {
+    let mut at = 0;
+    for &byte in pattern {
+        let rest = &text[at..];
+        let hex = |from: usize, to: usize| {
+            let digits = std::str::from_utf8(rest.get(from..to)?).ok()?;
+            u32::from_str_radix(digits, 16).ok()
+        };
+        let short = match byte {
+            8 => b'b',
+            b'\t' => b't',
+            b'\n' => b'n',
+            12 => b'f',
+            b'\r' => b'r',
+            other => other,
+        };
+        let can_be_short = matches!(byte, 8..=10 | 12 | 13 | b'"' | b'\\' | b'/');
+        at += match rest {
+            [] => return Some(Err(CutOff)),
+            [b'%', ..] if hex(1, 3) == Some(byte.into()) => 3,
+            [b'\\', b'u', ..] if hex(2, 6) == Some(byte.into()) => 6,
+            [b'\\', next, ..] if can_be_short && *next == short => 2,
+            [b'%'] | [b'%', _] | [b'\\'] => return Some(Err(CutOff)),
+            [b'\\', b'u', digits @ ..] if digits.len() < 4 => return Some(Err(CutOff)),
+            [first, ..] if *first == byte => 1,
+            _ => return None,
+        };
     }
+    Some(Ok(at))
 }
 
 /// Redacts a stream, including secrets split across writes.
 ///
-/// The end of the stream is held back until it cannot be part of a secret.
+/// An ending that could be part of a secret is held back until more text arrives.
+/// Use one writer for each stream. If another text follows a secret that was cut
+/// off, the fragment is no longer at the end and stays visible.
 /// Call [`finish`](Self::finish) when the stream ends for any reason.
 /// Dropping the writer discards the held text.
 #[must_use = "call finish to write the held text"]
@@ -148,7 +198,7 @@ impl<W: Write> RedactingWriter<'_, W> {
     /// Write the held text and return the output. An ending that could be the
     /// start of a secret is replaced.
     pub fn finish(mut self) -> io::Result<W> {
-        let rest = self.state.finish(self.redactor);
+        let rest = self.state.take(self.redactor, true);
         self.output.write_all(&rest)?;
         self.output.flush()?;
         Ok(self.output)
@@ -158,9 +208,7 @@ impl<W: Write> RedactingWriter<'_, W> {
 impl<W: Write> Write for RedactingWriter<'_, W> {
     fn write(&mut self, text: &[u8]) -> io::Result<usize> {
         self.state.buffer.extend_from_slice(text);
-        let held = self.redactor.longest.saturating_sub(1);
-        let ready = self.state.buffer.len().saturating_sub(held);
-        let clean = self.state.take(ready, self.redactor);
+        let clean = self.state.take(self.redactor, false);
         self.output.write_all(&clean)?;
         Ok(text.len())
     }
@@ -181,12 +229,25 @@ struct Pending {
 }
 
 impl Pending {
-    // Overlapping and adjacent secrets share one marker.
-    fn take(&mut self, count: usize, redactor: &Redactor) -> Vec<u8> {
-        let mut clean = Vec::with_capacity(count);
-        for index in 0..count {
-            if let Some(len) = redactor.match_len(&self.buffer[index..]) {
-                self.covered = self.covered.max(index + len);
+    // Take the text whose secrets are known. At the end of a stream, take all of
+    // it and treat a cut-off secret as a whole one. Overlapping and adjacent
+    // secrets share one marker.
+    fn take(&mut self, redactor: &Redactor, last: bool) -> Vec<u8> {
+        let mut clean = Vec::new();
+        let mut index = 0;
+        while index < self.buffer.len() {
+            let rest = self.buffer.len() - index;
+            let mut found = redactor.look(&self.buffer[index..]);
+            if found.cut_off {
+                if !last {
+                    break;
+                }
+                if rest >= MIN_FRAGMENT {
+                    found.len = rest;
+                }
+            }
+            if found.len > 0 {
+                self.covered = self.covered.max(index + found.len);
             }
             if index >= self.covered {
                 self.marked = false;
@@ -195,21 +256,10 @@ impl Pending {
                 self.marked = true;
                 clean.extend_from_slice(MARKER.as_bytes());
             }
+            index += 1;
         }
-        self.buffer.drain(..count);
-        self.covered = self.covered.saturating_sub(count);
-        clean
-    }
-
-    fn finish(&mut self, redactor: &Redactor) -> Vec<u8> {
-        let len = self.buffer.len();
-        let tail = len.saturating_sub(redactor.longest);
-        let cut = (tail..len).find(|&start| redactor.is_fragment(&self.buffer[start..]));
-        let mut clean = self.take(cut.unwrap_or(len), redactor);
-        if cut.is_some() && !self.marked {
-            clean.extend_from_slice(MARKER.as_bytes());
-        }
-        self.buffer.clear();
+        self.buffer.drain(..index);
+        self.covered = self.covered.saturating_sub(index);
         clean
     }
 }
@@ -219,10 +269,6 @@ fn add_forms(value: &[u8], patterns: &mut Vec<Vec<u8>>) {
     for last in [b"+/", b"-_"] {
         patterns.extend((0..3).map(|shift| base64_core(value, shift, last)));
     }
-    patterns.push(percent(value, b"0123456789ABCDEF"));
-    patterns.push(percent(value, b"0123456789abcdef"));
-    patterns.push(json(value, false));
-    patterns.push(json(value, true));
 }
 
 // Encode the value as it appears after `shift` unknown bytes, and keep only the
@@ -246,35 +292,6 @@ fn base64_core(value: &[u8], shift: usize, last: &[u8; 2]) -> Vec<u8> {
             }
         })
         .collect()
-}
-
-fn percent(value: &[u8], digits: &[u8; 16]) -> Vec<u8> {
-    let mut text = Vec::new();
-    for &byte in value {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            text.push(byte);
-        } else {
-            let (high, low) = (usize::from(byte >> 4), usize::from(byte & 15));
-            text.extend([b'%', digits[high], digits[low]]);
-        }
-    }
-    text
-}
-
-fn json(value: &[u8], escape_slash: bool) -> Vec<u8> {
-    let mut text = Vec::new();
-    for &byte in value {
-        match byte {
-            b'"' | b'\\' => text.extend([b'\\', byte]),
-            b'/' if escape_slash => text.extend(b"\\/"),
-            b'\n' => text.extend(b"\\n"),
-            b'\r' => text.extend(b"\\r"),
-            b'\t' => text.extend(b"\\t"),
-            0..=0x1f => text.extend(format!("\\u{byte:04x}").bytes()),
-            _ => text.push(byte),
-        }
-    }
-    text
 }
 
 #[cfg(test)]
@@ -307,9 +324,32 @@ mod tests {
             (&quotes, "\\\"".repeat(12)),
             (&mixed, "/\\\"".repeat(6)),
             (&bells, "\\u0007".repeat(12)),
+            (&bells, "%07".repeat(12)),
         ] {
             assert_eq!(clean(&[value], &format!("a {text} b")), "a [redacted] b");
         }
+    }
+
+    #[test]
+    fn escapes_can_be_mixed_and_can_cover_base64() {
+        // Encoders disagree about which characters they escape.
+        let value = "/+=\u{8}".repeat(3);
+        for text in [
+            "/%2B%3D%08".repeat(3),
+            "%2f+%3d%08".repeat(3),
+            "/\\u002B=\\b".repeat(3),
+            "\\/\\u002b\\u003D\\u0008".repeat(3),
+        ] {
+            assert_eq!(clean(&[&value], &format!("a {text} b")), "a [redacted] b");
+        }
+        let bytes = Secret::new(vec![0xfb; 12]).unwrap();
+        let text = Redactor::new([&bytes]).redact("%2B%2Fv7".repeat(4).as_bytes());
+        assert_eq!(text, MARKER.as_bytes());
+        // These values look like escapes of something else.
+        for value in ["%25".repeat(4), "\\n".repeat(4), "\\u0041".repeat(2)] {
+            assert_eq!(clean(&[&value], &format!("a {value} b")), "a [redacted] b");
+        }
+        assert_eq!(clean(&["aaaaaaaa"], "100% a \\u 50%"), "100% a \\u 50%");
     }
 
     #[test]
@@ -354,9 +394,20 @@ mod tests {
 
     #[test]
     fn every_split_of_a_stream_gives_the_same_text() {
-        let redactor = redactor(&["aaaabbbb", "bbbbcccc"]);
-        let text = b"x aaaabbbbcccc y bbbbcccc aaa aaaabbb";
-        let expected = b"x [redacted] y [redacted] aaa [redacted]";
+        let redactor = redactor(&[
+            "aaaabbbb",
+            "bbbbcccc",
+            "////////",
+            "%%%%%%%%",
+            "\\\\\\\\\\\\\\\\",
+        ]);
+        let percent = "%25".repeat(8);
+        let backslash = "\\u005c".repeat(8);
+        let text = format!(
+            "x aaaabbbbcccc y bbbbcccc %2F/\\/\\u002f//%2f/ {percent} {backslash} aaa aaaab%6"
+        );
+        let text = text.as_bytes();
+        let expected = b"x [redacted] y [redacted] [redacted] [redacted] [redacted] aaa [redacted]";
         for size in 1..=text.len() {
             let mut writer = redactor.writer(vec![]);
             for piece in text.chunks(size) {
@@ -379,8 +430,9 @@ mod tests {
         }
         let redactor = redactor(&["aaaaaaaa"]);
         assert!(redactor.writer(Closed).write_all(&[b'x'; 100]).is_err());
+        // This could be the start of the secret, so it is written by `finish`.
         let mut writer = redactor.writer(Closed);
-        writer.write_all(b"x").unwrap();
+        writer.write_all(b"aaaa").unwrap();
         assert!(writer.finish().is_err());
     }
 
