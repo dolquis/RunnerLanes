@@ -1,6 +1,6 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) that a host service could call and a [selector library](selector.md) that turns a runner listing into routes. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library](selector.md) that turns a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 
@@ -52,6 +52,8 @@ An illustrative request and reply for a local operator follow.
 Bind a mutation's request ID to the peer, operation and arguments. A matching retry returns the previous outcome. Reject reuse with different arguments. After a lost reply or restart, query current state before repeating any uncertain operation. The tray and menu bar use the same state and permissions as the CLI. Closing a window does not stop a running job.
 
 ## Admission and recovery
+
+The [supervisor library](host-supervisor.md) implements these rules for synthetic adapters. Power and capacity checks are left to the platform adapters. The guide also lists [which races it closes for the selector](host-supervisor.md#what-this-closes-for-the-selector).
 
 | Event | Service behavior | Evidence before reopening |
 | --- | --- | --- |

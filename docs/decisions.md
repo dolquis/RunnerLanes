@@ -20,7 +20,7 @@ This requires [platform-specific identity and recovery tests](credential-separat
 
 ## ADR-003. Keep development tooling outside the planner's dependency graph
 
-An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner, the guard library and the [selector library](selector.md). None has external dependencies. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile.
+An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner, the guard library, the [selector library](selector.md) and the [supervisor library](host-supervisor.md). None has external dependencies. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile.
 
 This creates two dependency graphs to audit. Check both and prepare the development dependencies before running offline tests. Moving a development dependency into a product target requires a separate review of the interface, supported platforms and cold-cache behavior.
 
@@ -39,3 +39,13 @@ A list of approved people would need upkeep and could disagree with GitHub's own
 Admit `push`, `pull_request` and `workflow_dispatch` from repositories that the policy lists by ID, if they are private and the head is in the same repository. Refuse public and internal repositories, forks and every bot. Apply this to the pull request author, the original actor and whoever started a rerun. Do not keep a list of people.
 
 Write access to an allowed repository therefore grants the ability to run code on the local machines. Review that access before listing a repository and whenever its members, teams, deploy keys or apps change. A bot that acts through a person's account looks like that person.
+
+## ADR-006. Let a saved record decide whether the slot is free
+
+A lock shows that a supervisor runs. It disappears with a crash, while the worker can continue. GitHub's listing shows registrations of one repository, and it can be incomplete or unavailable. Neither proves that a machine is free.
+
+Save a record before every action and free the slot only after the worker, the registration and the work area are confirmed gone. Use a small text format of our own with a version and a checksum. JSON would bring the first external dependency into the root workspace, and a database is too much for one record. Never recreate a missing, damaged or newer record automatically.
+
+Register before a job is known, because the selector chooses only runners that are online. Check the repository before each registration and the job in the runner's hook. A refused job fails instead of moving to a hosted runner.
+
+Recovery can therefore need a person. One damaged file or an unknown registration closes the machine until someone finds out what still exists. A later change of the format needs a migration.

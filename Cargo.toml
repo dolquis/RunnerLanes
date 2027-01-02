@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/guard", "crates/planner", "crates/selector"]
+members = ["crates/guard", "crates/planner", "crates/selector", "crates/supervisor"]
 resolver = "2"
 
 [workspace.package]
