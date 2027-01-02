@@ -6,10 +6,11 @@
 #![allow(dead_code)]
 
 use runnerlanes_guard::handoff::JitConfig;
-use runnerlanes_guard::trust::{AllowedRepository, Eligible, Policy};
+use runnerlanes_guard::trust::{AllowedRepository, Eligible, Listed, Policy};
 use runnerlanes_guard::Destination;
 use runnerlanes_supervisor::lock::SupervisorLock;
 use runnerlanes_supervisor::ports::*;
+use runnerlanes_supervisor::record::{decode, encode};
 use runnerlanes_supervisor::service::{Command, Ports, Service, Turn};
 use runnerlanes_supervisor::state::{Profile, Record, State, Work, WorkerId};
 use std::cell::RefCell;
@@ -82,8 +83,23 @@ pub struct Facts {
     pub lose_answer: bool,
     /// Answer a registration with the ID zero.
     pub zero_id: bool,
-    /// Only reading the repository or removing a runner fails.
+    /// Only this GitHub call fails.
     pub failing: &'static str,
+    /// This GitHub call takes effect once, and its answer is lost.
+    pub unanswered: &'static str,
+    /// GitHub refuses this label change for good.
+    pub refused: &'static str,
+    /// The repository turns public while the launcher starts.
+    pub public_after_start: bool,
+    /// Repositories that the policy lists from the next start on.
+    pub allowed: Vec<u64>,
+    /// Process identities, as the system reports them.
+    pub identities: BTreeMap<u64, String>,
+    /// GitHub removes a finished runner this much later.
+    pub removal_time: Duration,
+    leaving: BTreeMap<u64, Duration>,
+    /// The listing shows an earlier state.
+    pub old_list: Option<Vec<Runner>>,
     pub retry_after: Option<Duration>,
     /// Accept a removal without performing it yet.
     pub delay_removal: bool,
@@ -157,6 +173,14 @@ impl World {
             lose_answer: false,
             zero_id: false,
             failing: "",
+            unanswered: "",
+            refused: "",
+            public_after_start: false,
+            allowed: vec![7, 8],
+            identities: BTreeMap::new(),
+            removal_time: Duration::ZERO,
+            leaving: BTreeMap::new(),
+            old_list: None,
             retry_after: None,
             delay_removal: false,
             assign_late: false,
@@ -205,9 +229,53 @@ impl World {
         self.call(name, |w| {
             let down = w.offline || name == w.failing;
             let retry_after = w.retry_after;
+            let lost = name == w.unanswered;
+            if lost {
+                w.unanswered = "";
+            }
             (!down)
                 .then(|| effect(w))
+                .filter(|_| !lost)
                 .ok_or(Unavailable { retry_after })
+        })
+    }
+
+    fn label(
+        &self,
+        name: &str,
+        listed: &Listed<'_>,
+        runner: u64,
+        change: impl FnOnce(&mut BTreeSet<String>),
+    ) -> Result<(), LabelError> {
+        let refused = self.with(|w| w.refused == name);
+        let result = self.github(name, |w| {
+            assert!(w.mine.contains(&runner));
+            if let Some(runner) = w.runners.get_mut(&runner) {
+                assert_eq!(runner.repository, listed.repository());
+                if !refused {
+                    change(&mut runner.labels);
+                }
+            }
+        });
+        match result {
+            Ok(()) if refused => Err(LabelError::Refused),
+            other => other.map_err(LabelError::Unavailable),
+        }
+    }
+
+    /// Give the supervisor's registration another name.
+    pub fn rename(&self, name: &str) {
+        self.with(|w| {
+            let id = *w.mine.last().unwrap();
+            w.runners.get_mut(&id).unwrap().name = name.into();
+        });
+    }
+
+    /// The registrations of a repository as they are now.
+    pub fn listing(&self, repository: u64) -> Vec<Runner> {
+        self.with(|w| {
+            let runners = w.runners.iter().filter(|(_, r)| r.repository == repository);
+            runners.map(|(id, r)| view(*id, r)).collect()
         })
     }
 
@@ -234,6 +302,14 @@ impl World {
         self.with(|w| {
             w.end_due();
             let now = w.now;
+            let leaving = std::mem::take(&mut w.leaving);
+            for (id, time) in leaving {
+                if time <= now {
+                    w.runners.remove(&id);
+                } else {
+                    w.leaving.insert(id, time);
+                }
+            }
             for runner in w.runners.values_mut() {
                 let open = runner.labels.len() == 2 && runner.online && !runner.busy;
                 if open && w.queued > 0 {
@@ -255,7 +331,14 @@ impl World {
                 .filter_map(|(id, r)| r.busy.then_some(*id))
                 .collect();
             for id in busy {
-                let number = number(&w.runners.remove(&id).unwrap().name);
+                let runner = w.runners.get_mut(&id).unwrap();
+                (runner.busy, runner.online) = (false, false);
+                let number = number(&runner.name);
+                if w.removal_time.is_zero() {
+                    w.runners.remove(&id);
+                } else {
+                    w.leaving.insert(id, w.now + w.removal_time);
+                }
                 w.end(number);
                 w.served += 1;
             }
@@ -308,7 +391,12 @@ fn jit() -> JitConfig {
 }
 
 impl Registrar for World {
-    fn repository(&mut self, repository: u64) -> Result<Repository, Unavailable> {
+    fn api_origin(&self) -> &str {
+        ORIGIN
+    }
+
+    fn repository(&mut self, listed: &Listed<'_>) -> Result<Repository, Unavailable> {
+        let repository = listed.repository();
         self.github("repository", |w| Repository {
             api_origin: w.origin.into(),
             id: Some(w.answered_id.unwrap_or(repository)),
@@ -318,11 +406,14 @@ impl Registrar for World {
 
     fn register(
         &mut self,
-        work: &Work,
+        listed: &Listed<'_>,
         eligible: &Eligible<'_>,
+        work: &Work,
     ) -> Result<(u64, JitConfig), RegisterError> {
         assert_eq!(eligible.repository(), work.profile.repository());
+        assert_eq!(listed.repository(), work.profile.repository());
         self.call("register", |w| {
+            assert_eq!(w.visibility, Some("private"), "registered in public");
             if w.offline {
                 return Err(RegisterError::Uncertain);
             }
@@ -354,12 +445,12 @@ impl Registrar for World {
         })
     }
 
-    fn inspect(&mut self, repository: u64, runner: u64) -> Result<Option<Runner>, Unavailable> {
+    fn inspect(&mut self, listed: &Listed<'_>, runner: u64) -> Result<Option<Runner>, Unavailable> {
         self.github("inspect", |w| {
             let found = w
                 .runners
                 .get(&runner)
-                .filter(|r| r.repository == repository && !w.hidden)
+                .filter(|r| r.repository == listed.repository() && !w.hidden)
                 .map(|r| view(runner, r));
             if w.assign_late && found.as_ref().is_some_and(|r| r.online) {
                 w.assign_late = false;
@@ -369,37 +460,37 @@ impl Registrar for World {
         })
     }
 
-    fn list(&mut self, repository: u64) -> Result<Vec<Runner>, Unavailable> {
-        self.github("list", |w| {
-            w.runners
-                .iter()
-                .filter(|(_, r)| r.repository == repository)
-                .map(|(id, r)| view(*id, r))
-                .collect()
+    fn list(&mut self, listed: &Listed<'_>) -> Result<Vec<Runner>, Unavailable> {
+        let current = self.listing(listed.repository());
+        self.github("list", |w| w.old_list.clone().unwrap_or(current))
+    }
+
+    fn open(
+        &mut self,
+        listed: &Listed<'_>,
+        eligible: &Eligible<'_>,
+        runner: u64,
+        label: &str,
+    ) -> Result<(), LabelError> {
+        assert_eq!(listed.repository(), eligible.repository());
+        assert_eq!(self.with(|w| w.visibility), Some("private"));
+        self.label("open", listed, runner, |labels| {
+            labels.insert(label.into());
         })
     }
 
-    fn open(&mut self, _: u64, runner: u64, label: &str) -> Result<(), Unavailable> {
-        self.github("open", |w| {
-            assert!(w.mine.contains(&runner));
-            if let Some(runner) = w.runners.get_mut(&runner) {
-                runner.labels.insert(label.into());
-            }
+    fn close(&mut self, listed: &Listed<'_>, runner: u64, label: &str) -> Result<(), LabelError> {
+        self.label("close", listed, runner, |labels| {
+            labels.remove(label);
         })
     }
 
-    fn close(&mut self, _: u64, runner: u64, label: &str) -> Result<(), Unavailable> {
-        self.github("close", |w| {
-            assert!(w.mine.contains(&runner));
-            if let Some(runner) = w.runners.get_mut(&runner) {
-                runner.labels.remove(label);
-            }
-        })
-    }
-
-    fn remove(&mut self, _: u64, runner: u64) -> Result<Removal, Unavailable> {
+    fn remove(&mut self, listed: &Listed<'_>, runner: u64) -> Result<Removal, Unavailable> {
         self.github("remove", |w| {
             assert!(w.mine.contains(&runner), "removed a stranger");
+            if let Some(runner) = w.runners.get(&runner) {
+                assert_eq!(runner.repository, listed.repository());
+            }
             if w.runners.get(&runner).is_some_and(|r| r.busy) {
                 return Removal::Refused;
             }
@@ -489,22 +580,34 @@ impl WorkerHost for World {
                 "a number was used twice"
             );
             w.accepted.insert(work.number);
-            Ok(())
+            let identity = format!("boot-1:{}", work.number);
+            w.identities.insert(work.number, identity.clone());
+            if w.public_after_start {
+                w.visibility = Some("public");
+            }
+            Ok(identity)
         });
-        let input = started.map(|()| Input {
-            world: self.clone(),
-            number: work.number,
-            text: Vec::new(),
+        let result = started.map(|identity| {
+            let input = Input {
+                world: self.clone(),
+                number: work.number,
+                text: Vec::new(),
+            };
+            (WorkerId::new(&identity).unwrap(), input)
         });
         self.point();
-        let id = WorkerId::new(&format!("boot-1:{}", work.number)).unwrap();
-        input.map(|input| (id, input))
+        result
     }
 
-    fn probe(&mut self, number: u64, _: Option<&WorkerId>) -> Liveness {
+    fn probe(&mut self, number: u64, worker: Option<&WorkerId>) -> Liveness {
         self.call("probe", |w| {
+            let known = w.identities.get(&number).map(String::as_str);
             w.liveness.unwrap_or(match w.processes.get(&number) {
                 None | Some(Process::Gone) => Liveness::Gone,
+                // The process ID belongs to something else now.
+                Some(_) if worker.is_some() && worker.map(WorkerId::as_str) != known => {
+                    Liveness::Unknown
+                }
                 Some(_) => Liveness::Alive,
             })
         })
@@ -531,6 +634,7 @@ impl Store for World {
     type Error = DiskFull;
 
     fn save(&mut self, record: &Record) -> Result<(), DiskFull> {
+        assert_eq!(decode(&encode(record)).as_ref(), Ok(record));
         self.point();
         self.with(|w| {
             if w.save_fails {
@@ -579,7 +683,8 @@ impl Rig {
             id,
             trust_domain: "team".into(),
         };
-        let policy = Policy::new(ORIGIN, vec![allow(7), allow(8)]).unwrap();
+        let allowed = self.world.with(|w| w.allowed.clone());
+        let policy = Policy::new(ORIGIN, allowed.into_iter().map(allow).collect()).unwrap();
         let world = || self.world.clone();
         let ports = Ports {
             registrar: world(),

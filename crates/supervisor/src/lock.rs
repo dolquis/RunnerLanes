@@ -4,15 +4,23 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
-/// An exclusive lock on a file, held until this value is dropped.
+/// An exclusive lock on a file, held until this value and every
+/// [record](crate::record::OpenRecord) opened under it are dropped.
 ///
 /// The operating system releases it when the process ends, so a crash leaves
 /// no stale lock. It says nothing about the slot. A worker can outlive its
 /// supervisor, and only the saved record shows whether the slot is free.
-#[derive(Debug)]
 pub struct SupervisorLock {
-    _file: File,
+    _file: Arc<File>,
+}
+
+impl fmt::Debug for SupervisorLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A file's own output can contain its path.
+        f.write_str("SupervisorLock(..)")
+    }
 }
 
 #[derive(Debug)]
@@ -47,9 +55,18 @@ impl SupervisorLock {
             .open(path)
             .map_err(LockError::Io)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                _file: Arc::new(file),
+            }),
             Err(TryLockError::WouldBlock) => Err(LockError::Held),
             Err(TryLockError::Error(error)) => Err(LockError::Io(error)),
+        }
+    }
+
+    /// Keep the lock for as long as a record can be written.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            _file: Arc::clone(&self._file),
         }
     }
 }

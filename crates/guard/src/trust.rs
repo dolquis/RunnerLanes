@@ -1,8 +1,13 @@
-//! Trust decision that precedes any use of the management credential.
+//! Trust decisions that precede any use of the management credential.
 //!
 //! A request is admitted only if every fact is present and allowed. A missing
 //! or unknown fact refuses it. The mode can only narrow the result. A refusal
 //! says nothing about a hosted route, which the selector chooses.
+//!
+//! A registration has no request yet, and GitHub answers whether a repository
+//! is private only to a credential. The order there is [`evaluate_listing`]
+//! without any network access, the credential, [`evaluate_registration`] and
+//! then the registration. [`evaluate_job`] checks the job that GitHub assigns.
 //!
 //! Everyone who can push a branch to an allowed repository is trusted. Control
 //! of that repository's write access is therefore part of the boundary. Facts
@@ -219,15 +224,54 @@ fn allowed_repository<'a>(
     id: Option<u64>,
     visibility: Option<&str>,
 ) -> Result<&'a AllowedRepository, Refusal> {
-    let repository = policy
-        .repositories
-        .iter()
-        .find(|allowed| Some(allowed.id) == id)
-        .ok_or(Refusal::RepositoryNotAllowed)?;
+    let repository = listed_repository(policy, id)?;
     if visibility != Some("private") {
         return Err(Refusal::NotPrivate);
     }
     Ok(repository)
+}
+
+fn listed_repository(policy: &Policy, id: Option<u64>) -> Result<&AllowedRepository, Refusal> {
+    policy
+        .repositories
+        .iter()
+        .find(|allowed| Some(allowed.id) == id)
+        .ok_or(Refusal::RepositoryNotAllowed)
+}
+
+/// Proof that the policy lists a repository at the API that the caller will
+/// contact. It cannot be built elsewhere.
+///
+/// It allows a registration credential to be read, and nothing more. Registering
+/// needs an [`Eligible`] value, and a job needs [`evaluate_job`]. This value
+/// cannot be turned into either.
+#[derive(Debug)]
+pub struct Listed<'a> {
+    policy: &'a Policy,
+    repository: &'a AllowedRepository,
+}
+
+impl Listed<'_> {
+    pub fn repository(&self) -> u64 {
+        self.repository.id
+    }
+
+    pub fn api_origin(&self) -> &str {
+        &self.policy.api_origin
+    }
+}
+
+/// Compare a destination with the policy before anything is sent to it.
+pub fn evaluate_listing<'a>(
+    policy: &'a Policy,
+    api_origin: &str,
+    repository: u64,
+) -> Result<Listed<'a>, Refusal> {
+    if api_origin != policy.api_origin {
+        return Err(Refusal::EndpointNotAllowed);
+    }
+    let repository = listed_repository(policy, Some(repository))?;
+    Ok(Listed { policy, repository })
 }
 
 /// Facts about a repository, read again before every registration. `None`
@@ -297,6 +341,32 @@ pub fn open_credential<'a, V: Vault>(
     let admitted = evaluate(policy, request).map_err(AccessError::Refused)?;
     let secret = vault.read(&admitted).map_err(AccessError::Vault)?;
     Ok((admitted, secret))
+}
+
+/// Storage for the management credential, as the supervisor uses it to check a
+/// repository and to manage registrations.
+///
+/// Reading needs a [`Listed`] value, so nothing is read for a repository or an
+/// API that the policy does not list. Keep [`Vault`] for requests.
+pub trait RegistrationVault {
+    type Error;
+
+    fn read_for_registration(&self, listed: &Listed<'_>) -> Result<Secret, Self::Error>;
+}
+
+/// Compare the destination with the policy and read the credential only if it is
+/// listed.
+pub fn open_registration_credential<'a, V: RegistrationVault>(
+    policy: &'a Policy,
+    api_origin: &str,
+    repository: u64,
+    vault: &V,
+) -> Result<(Listed<'a>, Secret), AccessError<V::Error>> {
+    let listed = evaluate_listing(policy, api_origin, repository).map_err(AccessError::Refused)?;
+    let secret = vault
+        .read_for_registration(&listed)
+        .map_err(AccessError::Vault)?;
+    Ok((listed, secret))
 }
 
 // Requests are compared with this exact text. User information, ports, paths

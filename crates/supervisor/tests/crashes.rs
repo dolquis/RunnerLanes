@@ -7,8 +7,9 @@
 mod common;
 
 use common::*;
+use runnerlanes_supervisor::ports::Liveness;
 use runnerlanes_supervisor::service::Command;
-use runnerlanes_supervisor::state::State;
+use runnerlanes_supervisor::state::{Reason, State};
 use std::thread;
 
 /// One job for the first profile, a change of profile, one job for the second
@@ -85,4 +86,75 @@ fn a_second_crash_during_the_recovery_is_no_worse() {
             scope.spawn(move || EXIT_TIMES.map(|exit_time| part(number, exit_time)));
         }
     });
+}
+
+#[test]
+fn a_crash_while_blocked_or_resuming_changes_no_contradictory_registration() {
+    for liveness in [None, Some(Liveness::Unknown)] {
+        let run = |crash: Option<usize>| {
+            let mut rig = Rig::new("crash-blocked");
+            rig.command(Command::Resume);
+            rig.until_state(State::Accepting);
+            rig.world.rename("someone-else");
+            rig.world.with(|w| {
+                w.liveness = liveness;
+                w.crash_at = crash.map(|point| w.points() + point);
+            });
+            let before = rig.world.with(|w| w.points());
+            for _ in 0..3 {
+                for _ in 0..10 {
+                    rig.turn();
+                }
+                rig.command(Command::Resume);
+            }
+            rig.until_state(State::Blocked);
+            for _ in 0..10 {
+                rig.turn();
+            }
+            let reason = rig.service().status().reason;
+            assert_eq!(reason, Some(Reason::RegistrationMismatch), "{crash:?}");
+            assert_eq!(rig.world.count("close") + rig.world.count("remove"), 0);
+            rig.world.with(|w| w.points()) - before
+        };
+        for point in 1..=run(None) {
+            run(Some(point));
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_an_unproved_worker_is_resumed_still_ends_empty() {
+    let run = |crash: Option<usize>| {
+        let mut rig = Rig::new("crash-unproved");
+        rig.command(Command::Resume);
+        rig.until_state(State::Accepting);
+        rig.world.with(|w| {
+            w.liveness = Some(Liveness::Unknown);
+            w.crash_at = crash.map(|point| w.points() + point);
+        });
+        let before = rig.world.with(|w| w.points());
+        rig.until_state(State::Blocked);
+        for _ in 0..10 {
+            rig.turn();
+        }
+        rig.world.with(|w| w.liveness = None);
+        // A crash can lose a command, so repeat it.
+        for _ in 0..2000 {
+            let (next, paused) = rig.world.with(|w| (w.saved.next_number, w.saved.paused));
+            if next > 2 && rig.state() == State::Paused {
+                break;
+            } else if rig.state() == State::Blocked {
+                rig.command(Command::Resume);
+            } else if next > 2 && !paused {
+                rig.command(Command::Pause);
+            }
+            rig.turn();
+        }
+        assert_eq!(rig.state(), State::Paused, "{crash:?}");
+        assert!(rig.world.is_empty(1), "{crash:?}");
+        rig.world.with(|w| w.points()) - before
+    };
+    for point in 1..=run(None) {
+        run(Some(point));
+    }
 }

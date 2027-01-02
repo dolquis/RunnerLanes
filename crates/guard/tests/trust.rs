@@ -480,3 +480,41 @@ fn a_registration_uses_the_same_areas_as_a_request() {
     let refused = registration_areas(&eligible, &placement, 4);
     assert_eq!(refused, Err(InvalidLabel::Slot));
 }
+
+#[derive(Default)]
+struct FakeRegistrationVault(Cell<usize>);
+
+impl RegistrationVault for FakeRegistrationVault {
+    type Error = &'static str;
+
+    fn read_for_registration(&self, listed: &Listed<'_>) -> Result<Secret, Self::Error> {
+        self.0.set(self.0.get() + 1);
+        match listed.repository() {
+            7 => Ok(Secret::new("m".repeat(40)).unwrap()),
+            _ => Err("locked"),
+        }
+    }
+}
+
+#[test]
+fn a_registration_credential_is_read_only_for_a_listed_destination() {
+    let policy = policy();
+    let vault = FakeRegistrationVault::default();
+    let (listed, _) = open_registration_credential(&policy, ORIGIN, 7, &vault).unwrap();
+    assert_eq!((listed.repository(), listed.api_origin()), (7, ORIGIN));
+    assert_eq!(vault.0.get(), 1);
+    let error = open_registration_credential(&policy, ORIGIN, 8, &vault).unwrap_err();
+    assert_eq!(error, AccessError::Vault("locked"));
+
+    let vault = FakeRegistrationVault::default();
+    for (origin, repository, refusal) in [
+        (ORIGIN, 9, Refusal::RepositoryNotAllowed),
+        (ORIGIN, 0, Refusal::RepositoryNotAllowed),
+        ("https://other.example.test", 7, Refusal::EndpointNotAllowed),
+        ("", 7, Refusal::EndpointNotAllowed),
+    ] {
+        let result = open_registration_credential(&policy, origin, repository, &vault);
+        assert_eq!(result.unwrap_err(), AccessError::Refused(refusal));
+    }
+    assert_eq!(vault.0.get(), 0);
+}

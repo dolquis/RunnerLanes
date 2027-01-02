@@ -183,6 +183,13 @@ fn other_registration_material_is_refused() {
     ] {
         assert!(JitConfig::new(text).is_ok());
     }
+    // Only the length differs.
+    for (length, accepted) in [(30_000, true), (30_004, false)] {
+        let text = format!("ey{}", "J".repeat(length - 2));
+        assert_eq!(JitConfig::new(&text).is_ok(), accepted, "{length}");
+        let received = JitConfig::receive(text.as_bytes());
+        assert_eq!(received.is_ok(), accepted, "{length}");
+    }
 }
 
 // The text outputs of one worker. Real IPC, logging and crash handlers would
@@ -468,7 +475,25 @@ fn a_hook_needs_an_absolute_path_to_a_supported_script() {
         FilePath::new("").to_owned(),
         absolute.with_extension(""),
         absolute.with_extension("cmd"),
+        absolute.join("../check.ps1"),
+        absolute.join("../check.sh"),
     ] {
         assert_eq!(JobHook::new(&path), Err(InvalidHook), "{path:?}");
     }
+    if cfg!(windows) {
+        for path in [
+            r"\\server\share\check.ps1",
+            "//server/share/check.ps1",
+            r"\\?\UNC\server\share\check.ps1",
+            r"\\?\C:\synthetic\check.ps1",
+            r"\\.\C:\synthetic\check.ps1",
+            r"\synthetic\check.ps1",
+            r"C:check.ps1",
+        ] {
+            let result = JobHook::new(FilePath::new(path));
+            assert_eq!(result, Err(InvalidHook), "{path}");
+        }
+    }
+    let hook = JobHook::new(absolute).unwrap();
+    assert_eq!(format!("{hook:?}"), "JobHook(..)");
 }

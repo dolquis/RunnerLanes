@@ -1,6 +1,7 @@
 //! Offline building blocks for the management side of a host.
 //!
-//! [`trust`] decides whether a request may reach the management credential.
+//! [`trust`] decides whether a request or a registration may reach the
+//! management credential.
 //! [`workspace`] names the directories that an admitted request may use.
 //! [`environment`] and [`handoff`] control what a worker receives.
 //! [`secrecy`] removes known secrets from text before it leaves the process.

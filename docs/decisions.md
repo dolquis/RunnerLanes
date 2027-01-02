@@ -46,6 +46,6 @@ A lock shows that a supervisor runs. It disappears with a crash, while the worke
 
 Save a record before every action and free the slot only after the worker, the registration and the work area are confirmed gone. Use a small text format of our own with a version and a checksum. JSON would bring the first external dependency into the root workspace, and a database is too much for one record. Never recreate a missing, damaged or newer record automatically.
 
-Register before a job is known, because the selector chooses only runners that are online. Check the repository before each registration and the job in the runner's hook. A refused job fails instead of moving to a hosted runner.
+Register before a job is known, because the selector chooses only runners that are online. Compare the destination with the policy before the management credential is read, and make no exception for a cleanup. GitHub tells only with that credential whether the repository is private, so check this next, right before each registration and label. Check the job in the runner's hook. A refused job fails instead of moving to a hosted runner.
 
-Recovery can therefore need a person. One damaged file or an unknown registration closes the machine until someone finds out what still exists. A later change of the format needs a migration.
+Recovery can therefore need a person. One damaged file, an unknown registration or a repository that was deleted from the policy too early closes the machine until someone finds out what still exists. A later change of the format needs a migration.

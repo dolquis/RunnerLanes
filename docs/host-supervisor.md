@@ -26,14 +26,17 @@ These cases stay open.
 
 ## From registration to return
 
-1. List the repository's runners. A runner that follows this slot's naming scheme blocks the slot, because the record does not know it.
-2. Read the repository again. The policy has to list it, and it has to be private.
-3. Save a new work number. Create the work area, start the launcher and save its identity.
-4. Request a just-in-time configuration with the purpose label. Save the runner ID, then send the configuration to the launcher.
-5. When the runner is online, add the acceptance label.
-6. After the job, confirm that everything is gone and return the slot.
+1. Compare the API and the repository with the policy. If they are not listed, the slot blocks and nothing is sent. This comes before every call to GitHub, because each call uses the management credential.
+2. List the repository's runners. A runner that follows this slot's naming scheme blocks the slot, because the record does not know it.
+3. Read the repository. It has to be private.
+4. Save a new work number. Create the work area, start the launcher and save its identity.
+5. Read the repository again, because the start can take long. If it is still private, request a just-in-time configuration with the purpose label. Save the runner ID, then send the configuration to the launcher.
+6. When the runner is online, read the repository once more and add the acceptance label.
+7. After the job, confirm that everything is gone and return the slot.
 
 A launcher exits if its input closes without a configuration. A crash before the configuration is sent therefore leaves no runner. If the answer to the request is lost, the slot waits until the launcher is gone and a complete listing does not have the name. Nothing is removed in that case, because the runner ID is unknown.
+
+After a restart or a resume, the supervisor first compares the runner ID and the name with GitHub's answer. It changes no label before both match.
 
 ## Stop or change the profile
 
@@ -43,19 +46,33 @@ A profile names a repository, a native or guest environment and two labels. A ch
 
 The library has no operation that ends a process. An adapter must not add one to drain a worker, because the official runner [cancels its job when it is told to stop](https://github.com/actions/runner/blob/main/src/Runner.Listener/JobDispatcher.cs).
 
+### When a repository loses its permission
+
+| Change | What the supervisor does |
+| --- | --- |
+| The repository is public or internal now, and the policy still lists it | It registers nothing and adds no label. It can still look at its own runner, list, remove the label and remove the registration. It notices the change at the next registration or label. Until then, the [hook](#check-the-assigned-job) has to refuse a job |
+| The policy does not list the repository any more | It sends nothing, so the label and the registration stay. The slot blocks and stays occupied |
+| The repository is deleted, or the credential lost its access for good | The complete listing is not available, so the slot is never returned by itself. A person has to confirm what is left. There is no command yet that returns the slot after that |
+
+Pause the slot and wait until it is empty before you delete a repository from the policy. If the entry is already gone, list the repository again, restart the supervisor and resume. You can also remove the runner on GitHub, but the slot is returned only after the repository is listed again.
+
 ## Failures
 
-Five attempts in a row without a job block the slot. Failed starts and refused or unanswered registrations count too. A new profile starts at zero. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before an attempt does not count. It is retried after at most five minutes, or later if GitHub asks for it.
+Five attempts in a row without a job block the slot. Failed starts and refused or unanswered registrations count too. A new profile starts at zero. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before an attempt does not count. It is retried after at most five minutes, or later if GitHub asks for it. The record does not hold the wait that GitHub asked for, so a restart can try earlier.
+
+An attempt also ends and counts if GitHub refuses the acceptance label, or if the label cannot be added within five minutes. If the label cannot be removed, the supervisor still looks at the runner. It removes an idle one with its label and waits for a busy one.
 
 | Reason | Slot blocked | Meaning |
 | --- | --- | --- |
-| `unknown_registration`, `registration_mismatch`, `unknown_worker` | Yes | Ownership is not proved. No process, registration or work area is removed. The acceptance label of the recorded runner ID is removed, except after a mismatch |
+| `unknown_registration`, `registration_mismatch`, `unknown_worker` | Yes | Ownership is not proved. No process, registration or work area is removed. The acceptance label is removed only if the recorded runner ID and name still match |
 | `work_area_exists` | Yes | A new number already has a work area, so the record may be outdated |
-| `repository_refused` | Yes | The repository is not listed or not private |
+| `repository_refused` | Yes | The repository is not private, or the policy does not list it. In the second case, nothing was sent |
 | `too_many_failures` | Yes | Five attempts without a job |
 | `worker_lingers` | No | The worker still runs five minutes after it should have ended |
 | `registration_busy` | No | The worker is gone, but GitHub still reports its job |
 | `unconfirmed_registration` | No | A registration whose answer was lost still exists |
+| `answers_disagree` | No | GitHub does not find the registration by its ID, but still lists it |
+| `label_failed` | No | The acceptance label could not be added, or could not be removed yet |
 | `cleanup_failed` | No | The work area could not be deleted |
 | `github_unavailable` | No | GitHub did not answer |
 
@@ -65,9 +82,9 @@ If a command cannot be saved, it returns an error but still applies. The supervi
 
 ## The record
 
-The [record](../crates/supervisor/src/record.rs) is text with one `name=value` line per field, a version and a CRC-32. It holds the work number, GitHub's runner ID, the process identity, the profile, the pause and the number of failures. It holds no secret.
+The [record](../crates/supervisor/src/record.rs) is text with one `name=value` line per field, a version and a CRC-32. It holds the slot's name, the work number, the runner's name and GitHub's ID, the process identity, the profile, the pause and the number of failures. It holds no secret. The runner's name contains the slot's name and is visible on GitHub, so do not use the real name of the machine for the slot.
 
-A missing, damaged or newer record is an error and is never replaced. Creating the first record is a separate, explicit operation. Each save writes a new file and renames it, so a crash leaves the old or the new record. After a power failure, Windows may show the old one. The listing and an existing work area then reveal that it is outdated.
+A missing, damaged or newer record is an error and is never replaced. Only a record that was read or created under the lock can be saved. Creating the first record is a separate, explicit operation. Each save writes a new file and renames it, so a crash leaves the old or the new record. If a save reports an error, either of them can be there. After a power failure, Windows may show an older one even though the save succeeded. The listing and an existing work area then reveal a work number that is used again. They do not reveal a lost pause, profile change or failure, so a paused machine could accept work again. Check the state after a power failure.
 
 ## Check the assigned job
 
@@ -75,7 +92,7 @@ GitHub assigns a job after the registration, so the event and the people behind 
 
 Each platform adapter must meet these conditions. Otherwise an earlier job could disable the check for a later one.
 
-1. The management account owns the script and its directory. The execution account can only read them.
+1. The management account owns the script and every directory above it. The execution account can only read them.
 2. Each job gets a new runner directory from a managed original. The runner reads a `.env` file there, which [overrides the launcher's variables](https://github.com/actions/runner/blob/main/src/Runner.Listener/Program.cs).
 3. The execution account cannot write its PowerShell profiles or any directory on `PATH`. The runner [starts PowerShell scripts without `-NoProfile`](https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/ScriptHandlerHelpers.cs).
 4. No process of an earlier job survives.
@@ -88,4 +105,6 @@ Each platform adapter must meet these conditions. Otherwise an earlier job could
 - Whether and how soon an idle runner exits after its registration is removed.
 - How GitHub answers a removal while a job runs, and how soon it removes a runner that finished.
 - Whether an updated runner keeps the process relationship that the adapter watches.
+- How long GitHub's listing lags behind a registration and a removal. If a lost answer created a runner that the listing does not show yet, the slot is returned too early. That runner never started, and the next listing that shows it blocks the slot.
+- Whether saving fails on Windows while another program, such as a virus scanner, has the record open.
 - Restarts, sleep, logoff and power failure with the real process and file adapters.

@@ -9,8 +9,9 @@
 //! The slot is free only in [`Phase::Idle`]. It stays occupied until the worker
 //! is gone, its registration is confirmed absent and its work area is clean.
 
-use crate::ports::Unavailable;
-use crate::ports::{CleanFailed, Liveness, RegisterError, Removal, Runner, StartError};
+use crate::ports::{CleanFailed, LabelError, Liveness, RegisterError, Removal, Runner};
+use crate::ports::{StartError, Unavailable};
+use runnerlanes_guard::workspace::is_label;
 use runnerlanes_guard::Destination;
 use std::fmt;
 use std::time::Duration;
@@ -28,18 +29,20 @@ pub mod limits {
     pub const MAX_FAILURES: u32 = 5;
     /// Time for a started runner to appear online.
     pub const ONLINE: Duration = Duration::from_secs(120);
+    /// Time to add the acceptance label before the attempt ends.
+    pub const OPENING: Duration = Duration::from_secs(300);
     /// Time for GitHub to remove the registration of a finished runner.
     pub const REMOVAL: Duration = Duration::from_secs(30);
     /// Time for a worker to exit after its registration is gone.
     pub const EXIT: Duration = Duration::from_secs(300);
 }
 
-const MAX_SLOT: usize = 40;
 const MAX_NAME: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Invalid {
-    /// Not 1 to 40 lowercase letters, digits, `.`, `_` or `-`.
+    /// Refused by the guard's [`is_label`], because a work area could not have
+    /// this name.
     Slot,
     Repository,
     /// Not 1 to 64 ASCII letters, digits, `.`, `_` or `-`.
@@ -126,11 +129,6 @@ impl Profile {
     }
 }
 
-pub(crate) fn is_slot(text: &str) -> bool {
-    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b);
-    (1..=MAX_SLOT).contains(&text.len()) && text.bytes().all(allowed)
-}
-
 fn is_name(text: &str) -> bool {
     (1..=MAX_NAME).contains(&text.len())
         && text
@@ -194,7 +192,8 @@ pub enum Outcome {
     NoJob,
     /// It ran a job.
     Served,
-    /// Ended by a pause or a profile change.
+    /// Ended by a pause, a profile change or a repository that may not register
+    /// any more.
     Withdrawn,
 }
 
@@ -234,6 +233,10 @@ pub enum Reason {
     RegistrationBusy,
     /// A registration whose answer was lost still exists.
     UnconfirmedRegistration,
+    /// GitHub does not find the registration by its ID, but still lists it.
+    AnswersDisagree,
+    /// The acceptance label could not be added, or not be removed yet.
+    LabelFailed,
     CleanupFailed,
     GitHubUnavailable,
 }
@@ -250,6 +253,8 @@ impl fmt::Display for Reason {
             Self::WorkerLingers => "worker_lingers",
             Self::RegistrationBusy => "registration_busy",
             Self::UnconfirmedRegistration => "unconfirmed_registration",
+            Self::AnswersDisagree => "answers_disagree",
+            Self::LabelFailed => "label_failed",
             Self::CleanupFailed => "cleanup_failed",
             Self::GitHubUnavailable => "github_unavailable",
         })
@@ -284,7 +289,7 @@ impl Record {
     /// The first record of a machine. It starts paused. Never use it to replace
     /// a missing or damaged record, because numbers would repeat.
     pub fn first(slot: &str, profile: Profile) -> Result<Self, Invalid> {
-        if !is_slot(slot) {
+        if !is_label(slot) {
             return Err(Invalid::Slot);
         }
         Ok(Self {
@@ -329,10 +334,12 @@ pub enum Action {
     /// Read the profile's repository and decide whether it may register now.
     Check,
     Start,
+    /// Read the repository once more and register if it still may.
     Register,
     HandOver,
     Probe,
     Inspect,
+    /// Read the repository once more and add the label if it still may register.
     Open,
     Close,
     Remove,
@@ -355,7 +362,10 @@ pub enum Step {
 #[derive(Debug)]
 pub enum Event {
     Listed(Result<Vec<Runner>, Unavailable>),
-    /// Whether the repository may use this machine.
+    /// The policy does not list the repository or the API. Nothing was sent.
+    Unlisted,
+    /// Whether the repository may use this machine. Also the result of an
+    /// action that stopped at this question.
     Checked(Result<bool, Unavailable>),
     Started(Result<WorkerId, StartError>),
     Registered(Result<u64, RegisterError>),
@@ -363,8 +373,8 @@ pub enum Event {
     HandedOver(bool),
     Probed(Liveness),
     Inspected(Result<Option<Runner>, Unavailable>),
-    Opened(Result<(), Unavailable>),
-    Closed(Result<(), Unavailable>),
+    Opened(Result<(), LabelError>),
+    Closed(Result<(), LabelError>),
     Removed(Result<Removal, Unavailable>),
     Cleaned(Result<(), CleanFailed>),
     Released,
@@ -412,12 +422,26 @@ struct Live {
     probe_at: Duration,
     call_at: Duration,
     ready_at: Duration,
+    /// Next time to remove the label. Its failures must not delay other calls.
+    close_at: Duration,
+    /// Consecutive failures to remove the label.
+    unclosed: u32,
+    /// The label could not be added. Kept until it is added once.
+    unopened: bool,
     /// Consecutive calls without an answer.
     missed: u32,
     /// The call that was not answered last.
     missing: Option<Action>,
     /// GitHub answered since the start of this process.
     confirmed: bool,
+    /// The recorded ID and name matched since the last start, resume or block.
+    /// Labels are changed only then.
+    matched: bool,
+    /// The slot was blocked because they did not match, and nothing has
+    /// disproved that yet.
+    contested: bool,
+    /// The policy does not list the repository, so no call is possible.
+    unlisted: bool,
     surveyed: bool,
     undelivered: bool,
     busy: bool,
@@ -474,8 +498,7 @@ impl Machine {
         let Phase::Blocked { reason, work } = &mut self.record.phase else {
             return;
         };
-        // Look at a contradictory registration again before changing it.
-        let closed = *reason == Reason::RegistrationMismatch;
+        let contested = *reason == Reason::RegistrationMismatch;
         self.record.failures = 0;
         self.record.phase = match work.take() {
             None => Phase::Idle,
@@ -491,7 +514,7 @@ impl Machine {
         };
         self.live = Live {
             since: now,
-            closed,
+            contested,
             ..Live::default()
         };
         self.promote();
@@ -554,23 +577,29 @@ impl Machine {
                 };
                 return at(live.ready_at.max(live.call_at), now, action);
             }
-            // Close admission, but touch no registration of another owner.
+            // Close admission, but only after the recorded ID and name matched.
             Phase::Blocked {
                 reason,
                 work: Some(work),
             } if work.opened
                 && !live.closed
+                && !live.unlisted
                 && *reason != Reason::RegistrationMismatch
-                && work.claim != Claim::None =>
+                && matches!(work.claim, Claim::Runner(_)) =>
             {
-                return at(live.call_at, now, Action::Close);
+                return if live.matched {
+                    at(live.close_at, now, Action::Close)
+                } else {
+                    at(live.call_at, now, Action::Inspect)
+                };
             }
             Phase::Blocked { .. } => return Step::Rest,
             Phase::Occupied(work) => work,
         };
+        let mut time = live.call_at;
         let call = match work.stage {
             Stage::Preparing => return Step::Act(Action::Start),
-            Stage::Registering => return Step::Act(Action::Register),
+            Stage::Registering => return at(live.call_at, now, Action::Register),
             Stage::HandedOver if live.undelivered => return Step::Act(Action::HandOver),
             Stage::Retiring if !live.gone => return at(live.probe_at, now, Action::Probe),
             Stage::Retiring => match work.claim {
@@ -581,15 +610,19 @@ impl Machine {
                 Claim::Runner(_) if live.removable => Action::Remove,
                 Claim::Runner(_) => Action::Inspect,
             },
+            Stage::Opening | Stage::Closing if !live.matched => Action::Inspect,
             Stage::Opening => Action::Open,
-            Stage::Closing if !live.closed => Action::Close,
+            Stage::Closing if !live.closed && live.close_at <= live.call_at => {
+                time = live.close_at;
+                Action::Close
+            }
             Stage::Closing if live.removable => Action::Remove,
             Stage::HandedOver | Stage::Accepting | Stage::Closing => Action::Inspect,
         };
-        if work.stage != Stage::Retiring && live.probe_at <= live.call_at {
+        if work.stage != Stage::Retiring && live.probe_at <= time {
             return at(live.probe_at, now, Action::Probe);
         }
-        at(live.call_at, now, call)
+        at(time, now, call)
     }
 
     /// Record the result of the action that [`Machine::next`] named.
@@ -597,8 +630,8 @@ impl Machine {
         match event {
             Event::Listed(Err(error)) => self.miss(Action::List, error, now),
             Event::Inspected(Err(error)) => self.miss(Action::Inspect, error, now),
-            Event::Opened(Err(error)) => self.miss(Action::Open, error, now),
-            Event::Closed(Err(error)) => self.miss(Action::Close, error, now),
+            Event::Opened(Err(error)) => self.not_opened(error, now),
+            Event::Closed(Err(error)) => self.not_closed(error, now),
             Event::Removed(Err(error)) => {
                 self.live.removable = false;
                 self.miss(Action::Remove, error, now);
@@ -608,6 +641,7 @@ impl Machine {
                 self.listed(&runners, now);
             }
             Event::Checked(result) => self.checked(result, now),
+            Event::Unlisted => self.unlisted(now),
             Event::Started(result) => self.started(result, now),
             Event::Registered(result) => self.registered(result, now),
             Event::HandedOver(complete) => {
@@ -624,11 +658,13 @@ impl Machine {
             }
             Event::Opened(Ok(())) => {
                 self.answered(Action::Open, now);
+                self.live.unopened = false;
                 self.enter(Stage::Accepting, now);
             }
             Event::Closed(Ok(())) => {
                 self.answered(Action::Close, now);
                 self.live.closed = true;
+                self.live.unclosed = 0;
                 self.live.call_at = now;
             }
             Event::Removed(Ok(removal)) => {
@@ -669,6 +705,7 @@ impl Machine {
             Claim::Runner(id) => {
                 if runners.iter().any(|r| r.id == id) {
                     self.live.absent_since = None;
+                    self.live.notice = Some(Reason::AnswersDisagree);
                     return;
                 }
                 if named.is_some() {
@@ -684,10 +721,92 @@ impl Machine {
         }
         work.claim = Claim::None;
         self.live.notice = None;
+        self.live.contested = false;
         self.live.call_at = now;
     }
 
+    /// Nothing may be sent. Keep whatever the slot holds.
+    fn unlisted(&mut self, now: Duration) {
+        if !matches!(self.record.phase, Phase::Blocked { .. }) {
+            self.block(
+                if self.live.contested {
+                    Reason::RegistrationMismatch
+                } else {
+                    Reason::RepositoryRefused
+                },
+                now,
+            );
+        }
+        self.live.unlisted = true;
+    }
+
+    /// The repository was read again right before a registration or a label.
+    fn rechecked(&mut self, result: Result<bool, Unavailable>, now: Duration) {
+        let Some(work) = self.work_mut() else {
+            return;
+        };
+        let stage = match work.stage {
+            // Nothing was requested, so there is nothing to look for.
+            Stage::Registering => Stage::Retiring,
+            _ => Stage::Closing,
+        };
+        match result {
+            Err(error) if stage == Stage::Closing => {
+                self.not_opened(LabelError::Unavailable(error), now);
+            }
+            Err(error) => self.miss(Action::Register, error, now),
+            // The check before the next registration blocks the slot.
+            Ok(_) => {
+                if stage == Stage::Retiring {
+                    work.claim = Claim::None;
+                }
+                if work.outcome == Outcome::NoJob {
+                    work.outcome = Outcome::Withdrawn;
+                }
+                self.live.missed = 0;
+                self.enter(stage, now);
+            }
+        }
+    }
+
+    /// End the attempt if GitHub will not add the label.
+    fn not_opened(&mut self, error: LabelError, now: Duration) {
+        let end = self.live.since + limits::OPENING;
+        if let LabelError::Unavailable(error) = error {
+            self.miss(Action::Open, error, now);
+            let asked = error.retry_after.unwrap_or_default();
+            if now < end {
+                let next = self.live.call_at.min(end);
+                self.live.call_at = next.max(now + asked);
+                return;
+            }
+            self.live.missed = 0;
+            self.live.call_at = now + asked;
+        }
+        let call_at = self.live.call_at;
+        self.enter(Stage::Closing, now);
+        self.live.call_at = call_at;
+        self.live.close_at = call_at;
+        self.live.unopened = true;
+    }
+
+    /// Try again later, and look at the runner meanwhile. An idle one can be
+    /// removed with its label.
+    fn not_closed(&mut self, error: LabelError, now: Duration) {
+        let asked = match error {
+            LabelError::Refused => Duration::ZERO,
+            LabelError::Unavailable(error) => error.retry_after.unwrap_or_default(),
+        };
+        self.live.unclosed = self.live.unclosed.saturating_add(1);
+        self.live.close_at = now + retry_delay(self.live.unclosed).max(asked);
+        self.live.call_at = self.live.call_at.max(now + asked);
+        self.live.removable = false;
+    }
+
     fn checked(&mut self, result: Result<bool, Unavailable>, now: Duration) {
+        if self.record.work().is_some() {
+            return self.rechecked(result, now);
+        }
         // List again before the next attempt, whatever the answer is.
         self.live.surveyed = false;
         match result {
@@ -709,6 +828,7 @@ impl Machine {
                 });
                 self.live = Live {
                     since: now,
+                    unopened: self.live.unopened,
                     ..Live::default()
                 };
             }
@@ -735,6 +855,7 @@ impl Machine {
     }
 
     fn registered(&mut self, result: Result<u64, RegisterError>, now: Duration) {
+        self.live.missed = 0;
         let Some(work) = self.work_mut() else {
             return;
         };
@@ -763,6 +884,9 @@ impl Machine {
         };
         let retiring = work.stage == Stage::Retiring;
         match liveness {
+            Liveness::Unknown if self.live.contested => {
+                self.block(Reason::RegistrationMismatch, now);
+            }
             Liveness::Unknown => self.block(Reason::UnknownWorker, now),
             Liveness::Gone => {
                 if !retiring {
@@ -790,16 +914,24 @@ impl Machine {
     fn inspected(&mut self, runner: Option<Runner>, now: Duration) {
         let late = now >= self.live.since + limits::ONLINE;
         let settled = now >= self.live.since + limits::REMOVAL;
-        let Phase::Occupied(work) = &mut self.record.phase else {
-            return;
+        let (work, blocked) = match &mut self.record.phase {
+            Phase::Occupied(work) => (work, false),
+            Phase::Blocked {
+                work: Some(work), ..
+            } => (work, true),
+            _ => return,
         };
         let Some(runner) = runner else {
+            if blocked {
+                self.live.call_at = now + limits::LONGEST_RETRY;
+                return;
+            }
             self.live.busy = false;
             self.live.missed = 0;
             self.live.absent_since.get_or_insert(now);
             if work.stage == Stage::Retiring {
                 self.live.call_at = now;
-            } else if work.stage == Stage::HandedOver && late {
+            } else if matches!(work.stage, Stage::HandedOver | Stage::Opening) && late {
                 self.enter(Stage::Closing, now);
             }
             return;
@@ -807,6 +939,11 @@ impl Machine {
         self.live.absent_since = None;
         if work.claim != Claim::Runner(runner.id) || runner.name != work.runner_name {
             self.block(Reason::RegistrationMismatch, now);
+            return;
+        }
+        self.live.matched = true;
+        self.live.contested = false;
+        if blocked {
             return;
         }
         self.live.busy = runner.busy;
@@ -822,6 +959,7 @@ impl Machine {
                 self.enter(Stage::Opening, now);
             }
             Stage::HandedOver if late => self.enter(Stage::Closing, now),
+            Stage::Opening => self.live.call_at = now,
             Stage::Retiring if runner.busy => {
                 self.live.notice = Some(Reason::RegistrationBusy);
             }
@@ -852,6 +990,7 @@ impl Machine {
         self.live = Live {
             since: now,
             ready_at: self.live.ready_at.max(wait),
+            unopened: self.live.unopened,
             ..Live::default()
         };
         self.promote();
@@ -865,14 +1004,19 @@ impl Machine {
             return;
         };
         work.stage = stage;
+        let call_at = now.max(if self.live.missed > 0 {
+            self.live.call_at
+        } else {
+            now
+        });
         self.live = Live {
             since: now,
             probe_at: now,
-            call_at: now.max(if self.live.missed > 0 {
-                self.live.call_at
-            } else {
-                now
-            }),
+            call_at,
+            close_at: call_at,
+            unopened: self.live.unopened,
+            matched: self.live.matched,
+            contested: self.live.contested,
             ready_at: self.live.ready_at,
             missed: self.live.missed,
             missing: self.live.missing,
@@ -916,6 +1060,7 @@ impl Machine {
         self.live.missed = self.live.missed.saturating_add(1);
         let wait = retry_delay(self.live.missed).max(error.retry_after.unwrap_or_default());
         self.live.call_at = now + wait;
+        self.live.close_at = self.live.close_at.max(self.live.call_at);
     }
 
     fn work_mut(&mut self) -> Option<&mut Work> {
@@ -958,13 +1103,14 @@ impl Machine {
             _ => Admission::Closed,
         };
         let unreachable = (live.missed > 0).then_some(Reason::GitHubUnavailable);
+        let label = (live.unopened || live.unclosed > 0).then_some(Reason::LabelFailed);
         Status {
             state,
             admission,
             occupied: work.is_some(),
             reason: match &record.phase {
                 Phase::Blocked { reason, .. } => Some(*reason),
-                _ => live.notice.or(unreachable),
+                _ => live.notice.or(unreachable).or(label),
             },
             work_number: work.map(|work| work.number),
         }

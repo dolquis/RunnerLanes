@@ -11,7 +11,7 @@
 use crate::secrecy::Secret;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command};
 
 // Windows limits one variable to 32,767 characters.
@@ -37,10 +37,18 @@ impl std::error::Error for NotJitConfig {}
 /// the runner's directory overrides the variable that names the script, and a
 /// writable script or PowerShell profile can change what it does. The caller
 /// has to keep all of them out of the worker account's reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JobHook(PathBuf);
 
-/// The path is relative, or is not a `.sh` or `.ps1` file.
+impl fmt::Debug for JobHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The path is a private detail of the machine.
+        f.write_str("JobHook(..)")
+    }
+}
+
+/// The path is relative, contains `..`, is not on a local drive of Windows, or is
+/// not a `.sh` or `.ps1` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidHook;
 
@@ -57,7 +65,13 @@ impl JobHook {
         let supported = script
             .extension()
             .is_some_and(|extension| extension == "sh" || extension == "ps1");
-        if !script.is_absolute() || !supported {
+        // `Prefix` occurs only on Windows. Network and device paths are refused.
+        let direct = script.components().all(|part| match part {
+            Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+            Component::ParentDir => false,
+            _ => true,
+        });
+        if !script.is_absolute() || !direct || !supported {
             return Err(InvalidHook);
         }
         Ok(Self(script.to_owned()))
@@ -115,6 +129,10 @@ impl JitConfig {
     /// Start the runner process with the configuration in its environment.
     /// Call [`WorkerEnvironment::apply`](crate::environment::WorkerEnvironment::apply)
     /// on the command first, because it clears earlier variables.
+    ///
+    /// Nothing checks the job here. If the runner was registered before its job
+    /// was known, a job from a bot or a fork could run. Use
+    /// [`start_with_hook`](Self::start_with_hook) for such a runner.
     ///
     /// The command is consumed. On Unix its `Debug` output shows variables with
     /// their values, so it must not remain after the configuration is set.

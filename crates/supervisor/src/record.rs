@@ -7,9 +7,8 @@
 
 use crate::lock::SupervisorLock;
 use crate::ports::Store;
-use crate::state::{
-    is_slot, Claim, Outcome, Phase, Profile, Reason, Record, Stage, Work, WorkerId,
-};
+use crate::state::{limits, Claim, Outcome, Phase, Profile, Reason, Record, Stage, Work, WorkerId};
+use runnerlanes_guard::workspace::is_label;
 use runnerlanes_guard::Destination;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
@@ -61,6 +60,8 @@ pub enum RecordError {
     NewerVersion,
     /// It belongs to another slot.
     OtherSlot,
+    /// It could not be read back, so it was not written.
+    Invalid,
     Io(io::ErrorKind),
 }
 
@@ -72,6 +73,7 @@ impl fmt::Display for RecordError {
             Self::Damaged => f.write_str("record_damaged"),
             Self::NewerVersion => f.write_str("record_newer_version"),
             Self::OtherSlot => f.write_str("record_other_slot"),
+            Self::Invalid => f.write_str("record_invalid"),
             Self::Io(kind) => write!(f, "record_unavailable: {kind:?}"),
         }
     }
@@ -217,22 +219,43 @@ fn parse(text: &str) -> Option<Record> {
 
 /// Whether the state machine could have produced the record.
 fn is_consistent(record: &Record) -> bool {
-    let Some(work) = record.work() else {
-        return is_slot(&record.slot) && record.next_number > 0;
+    let budget = match &record.phase {
+        Phase::Blocked {
+            reason: Reason::TooManyFailures,
+            work,
+        } => work.is_none() && record.failures == limits::MAX_FAILURES,
+        _ => record.failures < limits::MAX_FAILURES,
     };
+    is_label(&record.slot)
+        && record.next_number > 0
+        && budget
+        && record
+            .work()
+            .is_none_or(|work| is_possible(record, work, &record.phase))
+}
+
+fn is_possible(record: &Record, work: &Work, phase: &Phase) -> bool {
+    let started = work.worker.is_some();
     let claimed = matches!(work.claim, Claim::Runner(id) if id > 0);
-    let blocked = matches!(record.phase, Phase::Blocked { .. });
-    is_slot(&record.slot)
-        && (1..record.next_number).contains(&work.number)
+    let untouched = !work.opened && !work.removing;
+    (1..record.next_number).contains(&work.number)
         && work.runner_name == record.runner_name(work.number)
         && match work.stage {
-            Stage::Preparing | Stage::Registering if blocked => false,
-            Stage::Preparing => work.worker.is_none() && work.claim == Claim::None,
-            Stage::Registering => work.worker.is_some() && work.claim == Claim::Unconfirmed,
-            Stage::HandedOver => work.worker.is_some() && claimed && !work.opened,
-            Stage::Opening | Stage::Accepting => work.worker.is_some() && claimed && work.opened,
-            Stage::Closing => work.worker.is_some() && claimed,
-            Stage::Retiring => !matches!(work.claim, Claim::Runner(0)),
+            Stage::Preparing | Stage::Registering if matches!(phase, Phase::Blocked { .. }) => {
+                false
+            }
+            Stage::Preparing => !started && work.claim == Claim::None && untouched,
+            Stage::Registering => started && work.claim == Claim::Unconfirmed && untouched,
+            Stage::HandedOver => started && claimed && untouched,
+            Stage::Opening | Stage::Accepting => {
+                started && claimed && work.opened && !work.removing
+            }
+            Stage::Closing => started && claimed,
+            Stage::Retiring => match work.claim {
+                Claim::None => started || untouched,
+                Claim::Unconfirmed => started && untouched,
+                Claim::Runner(_) => started && claimed,
+            },
         }
 }
 
@@ -278,6 +301,19 @@ pub fn checksum(bytes: &[u8]) -> u32 {
     })
 }
 
+/// Read a record, and no more than a record can have.
+pub fn read(source: impl Read) -> Result<Record, RecordError> {
+    let mut bytes = Vec::new();
+    source
+        .take(MAX_LEN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| RecordError::Io(error.kind()))?;
+    if bytes.len() as u64 > MAX_LEN {
+        return Err(RecordError::Damaged);
+    }
+    decode(std::str::from_utf8(&bytes).map_err(|_| RecordError::Damaged)?)
+}
+
 /// The record's file. Keep it in a directory that only the management account
 /// can write, apart from the lock file.
 pub struct RecordFile {
@@ -289,48 +325,83 @@ impl RecordFile {
         Self { path: path.into() }
     }
 
-    /// Read the record of `slot`. An error leaves the file as it is. Without the
-    /// lock, another supervisor could still change the record afterwards.
-    pub fn load(&self, _lock: &SupervisorLock, slot: &str) -> Result<Record, RecordError> {
+    /// Read the record of `slot`. An error leaves the file as it is, and nothing
+    /// can be saved.
+    pub fn load(
+        &self,
+        lock: &SupervisorLock,
+        slot: &str,
+    ) -> Result<(Record, OpenRecord), RecordError> {
         let file = File::open(&self.path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => RecordError::Missing,
             kind => RecordError::Io(kind),
         })?;
-        let mut bytes = Vec::new();
-        file.take(MAX_LEN + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| RecordError::Io(error.kind()))?;
-        if bytes.len() as u64 > MAX_LEN {
-            return Err(RecordError::Damaged);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| RecordError::Damaged)?;
-        let record = decode(text)?;
+        let record = read(file)?;
         if record.slot != slot {
             return Err(RecordError::OtherSlot);
         }
-        Ok(record)
+        Ok((record, self.open(lock)))
     }
 
     /// Create the first record on a new machine. This is an explicit operation,
     /// never a reaction to [`RecordError::Missing`].
-    pub fn initialize(&self, _lock: &SupervisorLock, record: &Record) -> Result<(), RecordError> {
+    pub fn initialize(
+        &self,
+        lock: &SupervisorLock,
+        record: &Record,
+    ) -> Result<OpenRecord, RecordError> {
         match fs::symlink_metadata(&self.path) {
             Ok(_) => Err(RecordError::Exists),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.replace(record),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut open = self.open(lock);
+                open.save(record)?;
+                Ok(open)
+            }
             Err(error) => Err(RecordError::Io(error.kind())),
         }
     }
 
+    fn open(&self, lock: &SupervisorLock) -> OpenRecord {
+        OpenRecord {
+            path: self.path.clone(),
+            _lock: lock.share(),
+        }
+    }
+}
+
+/// A record that was read or created under the lock, which it keeps. Only this
+/// value can replace the file.
+pub struct OpenRecord {
+    path: PathBuf,
+    _lock: SupervisorLock,
+}
+
+impl fmt::Debug for OpenRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The path is a private detail of the machine.
+        f.write_str("OpenRecord(..)")
+    }
+}
+
+impl Store for OpenRecord {
+    type Error = RecordError;
+
     // The rename swaps the complete new file in, so a crash leaves the old or
-    // the new record. After a power failure Windows may show the old one. The
-    // listing before a registration and the existing work area reveal that.
-    fn replace(&self, record: &Record) -> Result<(), RecordError> {
+    // the new record. If only the last step on Unix fails, the new one is
+    // already visible in spite of the error. A power failure can undo a rename
+    // that succeeded, and with it the last pause, profile change or failure.
+    // The listing and an existing work area reveal a number that is used again.
+    fn save(&mut self, record: &Record) -> Result<(), RecordError> {
+        let text = encode(record);
+        if decode(&text).as_ref() != Ok(record) {
+            return Err(RecordError::Invalid);
+        }
         let mut name = self.path.clone().into_os_string();
         name.push(".new");
         let new = Path::new(&name);
         let write = || -> io::Result<()> {
             let mut file = File::create(new)?;
-            file.write_all(encode(record).as_bytes())?;
+            file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
             fs::rename(new, &self.path)?;
@@ -342,13 +413,5 @@ impl RecordFile {
             Ok(())
         };
         write().map_err(|error| RecordError::Io(error.kind()))
-    }
-}
-
-impl Store for RecordFile {
-    type Error = RecordError;
-
-    fn save(&mut self, record: &Record) -> Result<(), RecordError> {
-        self.replace(record)
     }
 }

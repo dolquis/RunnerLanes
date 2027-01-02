@@ -2,7 +2,7 @@
 
 use crate::state::{Record, Work, WorkerId};
 use runnerlanes_guard::handoff::JitConfig;
-use runnerlanes_guard::trust::Eligible;
+use runnerlanes_guard::trust::{Eligible, Listed};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 pub struct Unavailable {
     /// Wait that GitHub asked for, if any.
     pub retry_after: Option<Duration>,
+}
+
+/// Why a label did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelError {
+    /// GitHub answered that it will not do this. Repeating the call is useless.
+    Refused,
+    Unavailable(Unavailable),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,32 +58,48 @@ pub struct Repository {
 }
 
 /// Runner registrations of one repository at a time.
+///
+/// Every call needs a [`Listed`] value, which also opens the
+/// [credential](runnerlanes_guard::trust::RegistrationVault). Only that value is
+/// needed to look at a recorded runner, to list, to remove its label and to
+/// remove it, so a repository that is not private any more can be cleaned up.
+/// A registration and the acceptance label need an [`Eligible`] value as well.
 pub trait Registrar {
+    /// Origin of the API that every call goes to. Answer without any call.
+    fn api_origin(&self) -> &str;
+
     /// Read the repository again. Never answer from a cache.
-    fn repository(&mut self, repository: u64) -> Result<Repository, Unavailable>;
+    fn repository(&mut self, listed: &Listed<'_>) -> Result<Repository, Unavailable>;
 
     /// Create a just-in-time configuration for `work`, with its runner name and
     /// purpose label. Leave the acceptance label out.
     fn register(
         &mut self,
-        work: &Work,
+        listed: &Listed<'_>,
         eligible: &Eligible<'_>,
+        work: &Work,
     ) -> Result<(u64, JitConfig), RegisterError>;
+
+    /// Add the label. Adding it again succeeds.
+    fn open(
+        &mut self,
+        listed: &Listed<'_>,
+        eligible: &Eligible<'_>,
+        runner: u64,
+        label: &str,
+    ) -> Result<(), LabelError>;
 
     /// `None` means that GitHub answered "not found". A credential that lost
     /// its access gets the same answer, so this alone proves nothing.
-    fn inspect(&mut self, repository: u64, runner: u64) -> Result<Option<Runner>, Unavailable>;
+    fn inspect(&mut self, listed: &Listed<'_>, runner: u64) -> Result<Option<Runner>, Unavailable>;
 
     /// Every registration. Return an error unless all pages arrived and agree.
-    fn list(&mut self, repository: u64) -> Result<Vec<Runner>, Unavailable>;
-
-    /// Add the label. Adding it again succeeds.
-    fn open(&mut self, repository: u64, runner: u64, label: &str) -> Result<(), Unavailable>;
+    fn list(&mut self, listed: &Listed<'_>) -> Result<Vec<Runner>, Unavailable>;
 
     /// Remove the label. Succeed if the label or the runner does not exist.
-    fn close(&mut self, repository: u64, runner: u64, label: &str) -> Result<(), Unavailable>;
+    fn close(&mut self, listed: &Listed<'_>, runner: u64, label: &str) -> Result<(), LabelError>;
 
-    fn remove(&mut self, repository: u64, runner: u64) -> Result<Removal, Unavailable>;
+    fn remove(&mut self, listed: &Listed<'_>, runner: u64) -> Result<Removal, Unavailable>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,8 +151,12 @@ pub trait WorkerHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanFailed;
 
-/// Durable storage for the record. `save` returns after the whole record is
-/// stored, and a failure leaves the previous one readable.
+/// Storage for the record.
+///
+/// After a success, the new record survives a crash of the process. After an
+/// error, either the previous or the new one is readable, and never a mixture.
+/// A power failure can also undo the last successful saves, such as a pause, a
+/// profile change or a counted failure. Check the state after one.
 pub trait Store {
     type Error;
 

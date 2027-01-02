@@ -1,10 +1,11 @@
 //! The loop that performs the state machine's actions.
 
 use crate::lock::SupervisorLock;
-use crate::ports::{Clock, RegisterError, Registrar, Repository, StartError, Store, WorkerHost};
+use crate::ports::{Clock, Registrar, Repository, StartError, Store, WorkerHost};
 use crate::state::{Action, Claim, Event, Machine, Profile, Record, Status, Step, Work};
 use runnerlanes_guard::handoff::JitConfig;
-use runnerlanes_guard::trust::{evaluate_registration, Eligible, Policy, RepositoryFacts};
+use runnerlanes_guard::trust::{evaluate_listing, evaluate_registration};
+use runnerlanes_guard::trust::{Eligible, Policy, RepositoryFacts};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
@@ -44,7 +45,7 @@ pub struct Service<R, H: WorkerHost, S, C> {
     machine: Machine,
     policy: Policy,
     ports: Ports<R, H, S, C>,
-    /// The answer that the current registration is based on.
+    /// The answer that the next start is based on.
     repository: Option<Repository>,
     input: Option<H::Input>,
     config: Option<JitConfig>,
@@ -147,7 +148,7 @@ where
 
     fn settle(&mut self) -> Result<(), S::Error> {
         self.unsaved = true;
-        // A later retry must not register with an old answer.
+        // A later retry must not start a worker with an old answer.
         let repository = self.repository.take();
         if !self.machine.needs_input() {
             self.input = None;
@@ -160,59 +161,77 @@ where
     }
 
     fn perform(&mut self, action: Action) -> Event {
-        let Ports {
-            registrar, host, ..
-        } = &mut self.ports;
-        let record = self.machine.record();
-        let Some(work) = record.work() else {
-            return match action {
-                Action::List => Event::Listed(registrar.list(record.profile.repository())),
-                _ => {
-                    let id = record.profile.repository();
-                    let answer = registrar.repository(id);
-                    Event::Checked(answer.map(|repository| {
-                        let eligible = eligible(&self.policy, id, Some(&repository)).is_some();
-                        self.repository = Some(repository);
-                        eligible
-                    }))
-                }
-            };
-        };
-        let current = self.repository.as_ref();
-        let repository = work.profile.repository();
-        let label = work.profile.acceptance();
-        match action {
-            // The machine checks only while the slot is free.
-            Action::List | Action::Check => Event::Listed(registrar.list(repository)),
-            Action::Start => Event::Started(
-                eligible(&self.policy, repository, current)
+        let host = &mut self.ports.host;
+        match (action, self.machine.record().work()) {
+            (Action::Start, Some(work)) => {
+                // The machine asks for a start right after the check.
+                let answer = self.repository.take();
+                let started = answer
+                    .and_then(|answer| eligible(&self.policy, work.profile.repository(), &answer))
                     .ok_or(StartError::Failed)
-                    .and_then(|eligible| host.start(work, &eligible))
-                    .map(|(worker, input)| {
-                        self.input = Some(input);
-                        worker
-                    }),
-            ),
-            Action::Register => Event::Registered(
-                eligible(&self.policy, repository, current)
-                    .ok_or(RegisterError::NotCreated { retry_after: None })
-                    .and_then(|eligible| registrar.register(work, &eligible))
-                    .map(|(id, config)| {
-                        self.config = Some(config);
-                        id
-                    }),
-            ),
-            Action::HandOver => Event::HandedOver(match (self.config.take(), self.input.take()) {
-                (Some(config), Some(input)) => config.send(input).is_ok(),
-                _ => false,
-            }),
-            Action::Probe => Event::Probed(host.probe(work.number, work.worker.as_ref())),
-            Action::Inspect => Event::Inspected(registrar.inspect(repository, runner(work))),
-            Action::Open => Event::Opened(registrar.open(repository, runner(work), label)),
-            Action::Close => Event::Closed(registrar.close(repository, runner(work), label)),
-            Action::Remove => Event::Removed(registrar.remove(repository, runner(work))),
-            Action::Clean => Event::Cleaned(host.clean(work.number)),
-            Action::Release => Event::Released,
+                    .and_then(|eligible| host.start(work, &eligible));
+                Event::Started(started.map(|(worker, input)| {
+                    self.input = Some(input);
+                    worker
+                }))
+            }
+            (Action::HandOver, _) => {
+                Event::HandedOver(match (self.config.take(), self.input.take()) {
+                    (Some(config), Some(input)) => config.send(input).is_ok(),
+                    _ => false,
+                })
+            }
+            (Action::Probe, Some(work)) => {
+                Event::Probed(host.probe(work.number, work.worker.as_ref()))
+            }
+            (Action::Clean, Some(work)) => Event::Cleaned(host.clean(work.number)),
+            (Action::Release, _) => Event::Released,
+            _ => self.call_github(action),
+        }
+    }
+
+    fn call_github(&mut self, action: Action) -> Event {
+        let registrar = &mut self.ports.registrar;
+        let record = self.machine.record();
+        let work = record.work();
+        let profile = work.map_or(&record.profile, |work| &work.profile);
+        let (id, label) = (profile.repository(), profile.acceptance());
+        // Nothing may be sent to a destination that the policy does not list.
+        let Ok(listed) = evaluate_listing(&self.policy, registrar.api_origin(), id) else {
+            return Event::Unlisted;
+        };
+        let runner = work.map_or(0, runner);
+        match (action, work) {
+            (Action::Inspect, _) => Event::Inspected(registrar.inspect(&listed, runner)),
+            (Action::Close, _) => Event::Closed(registrar.close(&listed, runner, label)),
+            (Action::Remove, _) => Event::Removed(registrar.remove(&listed, runner)),
+            (Action::Check | Action::Register | Action::Open, _) => {
+                let repository = match registrar.repository(&listed) {
+                    Ok(repository) => repository,
+                    Err(error) => return Event::Checked(Err(error)),
+                };
+                let Some(eligible) = eligible(&self.policy, id, &repository) else {
+                    return Event::Checked(Ok(false));
+                };
+                match (action, work) {
+                    (Action::Register, Some(work)) => {
+                        Event::Registered(registrar.register(&listed, &eligible, work).map(
+                            |(id, config)| {
+                                self.config = Some(config);
+                                id
+                            },
+                        ))
+                    }
+                    (Action::Open, _) => {
+                        Event::Opened(registrar.open(&listed, &eligible, runner, label))
+                    }
+                    _ => {
+                        self.repository = Some(repository);
+                        Event::Checked(Ok(true))
+                    }
+                }
+            }
+            _ => Event::Listed(registrar.list(&listed)),
         }
     }
 }
@@ -221,9 +240,8 @@ where
 fn eligible<'a>(
     policy: &'a Policy,
     expected: u64,
-    repository: Option<&Repository>,
+    repository: &Repository,
 ) -> Option<Eligible<'a>> {
-    let repository = repository?;
     let facts = RepositoryFacts {
         api_origin: &repository.api_origin,
         repository: repository.id,

@@ -131,8 +131,9 @@ fn paths(
     })
 }
 
-/// Accept lowercase names that mean the same directory on every platform.
-pub(crate) fn is_label(text: &str) -> bool {
+/// Accept lowercase names that mean the same directory on every platform. A
+/// slot name has to pass this before it is saved anywhere.
+pub fn is_label(text: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b);
     let stem = text.split('.').next().unwrap_or_default();
     let device = matches!(stem, "con" | "prn" | "aux" | "nul")

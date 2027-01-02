@@ -37,10 +37,12 @@ fn one_job_takes_the_steps_in_order() {
             "list",
             "repository",
             "start",
+            "repository",
             "register",
             "probe",
             "inspect",
             "probe",
+            "repository",
             "open"
         ]
     );
@@ -252,6 +254,116 @@ fn a_repository_that_is_not_private_or_not_listed_never_starts_anything() {
 }
 
 #[test]
+fn a_repository_that_turns_public_during_the_start_is_not_registered() {
+    let mut rig = resumed("public-start");
+    rig.world.with(|w| w.public_after_start = true);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert_eq!(rig.world.count("start"), 1);
+    assert_eq!(rig.world.count("register"), 0);
+    assert!(rig.world.is_empty(0));
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+
+    // The question can stay open for a while. It is asked again each time.
+    let mut rig = resumed("unknown-start");
+    rig.until("started", |rig| rig.world.count("start") == 1);
+    rig.world.with(|w| w.failing = "repository");
+    for _ in 0..20 {
+        rig.turn();
+    }
+    assert_eq!(reason(&mut rig), Some(Reason::GitHubUnavailable));
+    assert_eq!(rig.world.count("register"), 0);
+    rig.world.with(|w| w.failing = "");
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.service().status().work_number, Some(1));
+}
+
+#[test]
+fn a_repository_that_is_public_now_is_only_cleaned_up() {
+    // Before the label was added.
+    let mut rig = resumed("public-open");
+    rig.until("registered", |rig| rig.world.count("register") == 1);
+    rig.world.with(|w| w.visibility = Some("public"));
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert_eq!(rig.world.count("open"), 0);
+    assert!(rig.world.is_empty(0));
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+
+    // While the runner accepts jobs, with and without one.
+    for visibility in ["public", "internal"] {
+        for busy in [false, true] {
+            let mut rig = resumed("public-accepting");
+            rig.world.with(|w| w.queued = u32::from(busy));
+            let state = if busy { State::Busy } else { State::Accepting };
+            rig.until_state(state);
+            rig.world.with(|w| w.visibility = Some(visibility));
+            rig.command(Command::Pause);
+            for _ in 0..20 {
+                rig.turn();
+            }
+            rig.world.finish();
+            rig.until_state(State::Paused);
+            assert!(rig.world.is_empty(0));
+            assert_eq!(rig.world.count("close"), 1);
+            assert_eq!(rig.world.count("remove"), usize::from(!busy));
+            rig.command(Command::Resume);
+            rig.until_state(State::Blocked);
+            assert_eq!(rig.world.count("register"), 1);
+        }
+    }
+}
+
+#[test]
+fn nothing_is_sent_for_a_repository_that_the_policy_does_not_list() {
+    let other = Profile::new("x", 9, runnerlanes_guard::Destination::Native, "a", "b").unwrap();
+    let mut rig = Rig::new("unlisted");
+    rig.command(Command::Switch(other));
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert_eq!(rig.turn(), Some(Turn::Rest));
+    assert!(rig.world.with(|w| w.calls.is_empty()));
+
+    // The entry was deleted while a runner was registered.
+    let mut rig = resumed("delisted");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| {
+        w.allowed = vec![8];
+        w.calls.clear();
+    });
+    for _ in 0..2 {
+        rig.restart();
+        rig.command(Command::Resume);
+        rig.until_state(State::Blocked);
+        assert_eq!(rig.turn(), Some(Turn::Rest));
+        let status = rig.service().status();
+        assert_eq!(status.reason, Some(Reason::RepositoryRefused));
+        assert!(status.occupied);
+        assert_eq!(status.admission, Admission::Unknown);
+    }
+    assert!(rig.world.with(|w| w.calls.iter().all(|c| c == "probe")));
+    assert_eq!(rig.world.with(|w| w.runners.len()), 1);
+
+    // The entry is back.
+    rig.world.with(|w| w.allowed = vec![7, 8]);
+    rig.restart();
+    rig.command(Command::Resume);
+    rig.until("next", |rig| rig.world.count("start") == 1);
+    assert_eq!(rig.world.count("remove"), 1);
+
+    // A contradiction that was found before stays the reason.
+    rig.until_state(State::Accepting);
+    rig.world.rename("someone-else");
+    rig.until_state(State::Blocked);
+    rig.world.with(|w| w.allowed = vec![8]);
+    rig.restart();
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RegistrationMismatch));
+}
+
+#[test]
 fn an_unknown_registration_with_the_slots_name_is_left_alone() {
     let mut rig = Rig::new("stranger");
     rig.world.stranger(900, "rl-slot-a-7", 7);
@@ -301,6 +413,72 @@ fn another_registration_under_the_recorded_name_is_not_removed() {
     assert_eq!(reason(&mut rig), Some(Reason::RegistrationMismatch));
     assert_eq!(rig.world.count("remove"), 0);
     assert!(rig.world.with(|w| w.runners.contains_key(&900)));
+}
+
+#[test]
+fn a_registration_with_another_name_keeps_its_label() {
+    let blocked = |test: &str| {
+        let mut rig = resumed(test);
+        rig.until_state(State::Accepting);
+        rig.world.rename("someone-else");
+        rig.until_state(State::Blocked);
+        assert_eq!(reason(&mut rig), Some(Reason::RegistrationMismatch));
+        assert_eq!(rig.service().status().admission, Admission::Unknown);
+        rig
+    };
+    let settle = |rig: &mut Rig| {
+        for _ in 0..30 {
+            rig.turn();
+        }
+        assert_eq!(rig.state(), State::Blocked);
+        assert_eq!(reason(rig), Some(Reason::RegistrationMismatch));
+        assert_eq!(rig.turn(), Some(Turn::Rest));
+        assert_eq!(rig.world.count("close") + rig.world.count("remove"), 0);
+    };
+    // With and without a restart, and while the worker cannot be proved.
+    for liveness in [None, Some(Liveness::Unknown)] {
+        for restart in [false, true] {
+            let mut rig = blocked("renamed");
+            settle(&mut rig);
+            rig.world.with(|w| w.liveness = liveness);
+            rig.command(Command::Resume);
+            if restart {
+                rig.restart();
+            }
+            settle(&mut rig);
+            rig.restart();
+            settle(&mut rig);
+        }
+    }
+
+    // The reason stays if GitHub cannot be asked again.
+    let mut rig = blocked("renamed-offline");
+    rig.world.with(|w| {
+        w.liveness = Some(Liveness::Unknown);
+        w.offline = true;
+    });
+    rig.command(Command::Resume);
+    settle(&mut rig);
+
+    // The name is right again. Only an operator continues.
+    let mut rig = blocked("renamed-back");
+    rig.world.rename("rl-slot-a-1");
+    settle(&mut rig);
+    rig.command(Command::Resume);
+    rig.until("label removed", |rig| rig.world.count("close") == 1);
+    assert_eq!(rig.world.count("remove"), 0);
+    rig.until("next", |rig| rig.world.count("start") == 2);
+}
+
+#[test]
+fn a_process_with_another_identity_is_not_the_worker() {
+    let mut rig = resumed("identity");
+    rig.until_state(State::Accepting);
+    rig.world
+        .with(|w| w.identities.insert(1, "boot-2:1".into()));
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::UnknownWorker));
+    assert!(rig.service().status().occupied);
 }
 
 #[test]
@@ -453,7 +631,11 @@ fn not_found_alone_does_not_free_the_slot() {
     // The listing still has the runner.
     assert_eq!(rig.state(), State::Retiring);
     assert!(rig.service().status().occupied);
+    assert_eq!(reason(&mut rig), Some(Reason::AnswersDisagree));
     assert_eq!(rig.world.count("start"), 1);
+    rig.world.with(|w| w.hidden = false);
+    rig.until("next", |rig| rig.world.count("start") == 2);
+    assert_ne!(reason(&mut rig), Some(Reason::AnswersDisagree));
 }
 
 #[test]
@@ -586,7 +768,8 @@ fn nothing_happens_while_the_record_cannot_be_saved() {
         let _ = rig.service().turn();
     }
     assert_eq!(rig.service().turn(), Err(DiskFull));
-    assert!(rig.world.with(|w| w.calls.len()) <= calls + 1);
+    // A registration reads the repository first.
+    assert!(rig.world.with(|w| w.calls.len()) <= calls + 2);
     rig.world.with(|w| w.save_fails = false);
     rig.until_state(State::Accepting);
 }
@@ -801,4 +984,189 @@ fn a_missing_registration_is_not_shown_as_open() {
         rig.turn();
     }
     assert_eq!(rig.service().status().admission, Admission::Unknown);
+}
+
+fn now(rig: &Rig) -> u64 {
+    rig.world.with(|w| w.now.as_secs())
+}
+
+#[test]
+fn a_label_that_cannot_be_added_ends_the_attempt() {
+    // GitHub refuses it for good.
+    let mut rig = resumed("refused-label");
+    rig.world.with(|w| w.refused = "open");
+    for failures in 1..=5 {
+        rig.until("failure", |rig| {
+            rig.world.with(|w| w.saved.failures) == failures
+        });
+        assert_eq!(rig.world.count("open"), failures as usize);
+        if failures < 5 {
+            assert_eq!(rig.state(), State::Waiting);
+            assert_eq!(reason(&mut rig), Some(Reason::LabelFailed));
+        }
+    }
+    assert_eq!(reason(&mut rig), Some(Reason::TooManyFailures));
+    assert!(rig.world.is_empty(0));
+    rig.world.with(|w| w.refused = "");
+    rig.command(Command::Resume);
+    rig.until_state(State::Accepting);
+    assert_eq!(reason(&mut rig), None);
+
+    // It only fails for now, and this lasts too long.
+    for name in ["open", "repository"] {
+        let mut rig = resumed("failing-label");
+        rig.until("registered", |rig| rig.world.count("register") == 1);
+        rig.world.with(|w| w.failing = name);
+        let before = rig.world.count(name);
+        rig.until("first", |rig| rig.world.count(name) > before);
+        let first = now(&rig);
+        rig.until_state(State::Draining);
+        assert_eq!(now(&rig) - first, 300, "{name}");
+        assert_eq!(reason(&mut rig), Some(Reason::LabelFailed));
+        rig.until("released", |rig| rig.world.with(|w| w.saved.failures) == 1);
+        assert!(rig.world.is_empty(0));
+    }
+
+    // It fails once.
+    let mut rig = resumed("late-label");
+    rig.world.with(|w| w.failing = "open");
+    rig.until("tried", |rig| rig.world.count("open") == 1);
+    rig.world.with(|w| w.failing = "");
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+}
+
+#[test]
+fn a_label_that_cannot_be_removed_does_not_hold_the_slot() {
+    type Change = fn(&mut Facts);
+    let cases: [Change; 2] = [|w| w.failing = "close", |w| w.refused = "close"];
+    for change in cases {
+        // An idle runner goes away with its label.
+        let mut rig = resumed("stuck-label");
+        rig.until_state(State::Accepting);
+        rig.world.with(change);
+        rig.command(Command::Pause);
+        rig.until_state(State::Paused);
+        assert!(rig.world.is_empty(0));
+        rig.command(Command::Resume);
+        rig.until_state(State::Accepting);
+        rig.command(Command::Switch(guest()));
+        rig.until_state(State::Accepting);
+        assert_eq!(rig.world.with(|w| w.saved.profile.clone()), guest());
+
+        // A job finishes first.
+        rig.world.with(|w| w.queued = 1);
+        rig.until_state(State::Busy);
+        let removed = rig.world.count("remove");
+        let closed = rig.world.count("close");
+        let start = now(&rig);
+        rig.command(Command::Pause);
+        while now(&rig) < start + 200 {
+            rig.turn();
+        }
+        let status = rig.service().status();
+        assert_eq!(status.state, State::Draining);
+        assert_eq!(status.admission, Admission::Unknown);
+        assert_eq!(status.reason, Some(Reason::LabelFailed));
+        assert_eq!(rig.world.count("remove"), removed);
+        // After 0, 5, 15, 35, 75 and 155 seconds.
+        assert_eq!(rig.world.count("close"), closed + 6);
+        rig.world.finish();
+        rig.until_state(State::Paused);
+        assert_eq!(reason(&mut rig), None);
+    }
+}
+
+#[test]
+fn a_lost_answer_about_a_change_is_settled_by_looking_again() {
+    for name in ["open", "close", "remove"] {
+        let mut rig = resumed("unanswered");
+        rig.world.with(|w| w.unanswered = name);
+        rig.until_state(State::Accepting);
+        rig.command(Command::Pause);
+        rig.until_state(State::Paused);
+        assert!(rig.world.is_empty(0), "{name}");
+        assert_eq!(rig.world.with(|w| w.unanswered), "");
+        assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+    }
+}
+
+#[test]
+fn an_old_listing_does_not_free_the_slot() {
+    // A removed registration is still listed.
+    let mut rig = resumed("old-list");
+    rig.until_state(State::Accepting);
+    let old = rig.world.listing(7);
+    rig.world.with(|w| w.old_list = Some(old));
+    rig.command(Command::Pause);
+    rig.until("removed", |rig| rig.world.count("remove") == 1);
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert_eq!(rig.state(), State::Retiring);
+    rig.world.with(|w| w.old_list = None);
+    rig.until_state(State::Paused);
+
+    // A registration whose answer was lost is not listed yet. Its runner never
+    // started, and the next listing that shows it closes the slot.
+    let mut rig = resumed("early-list");
+    rig.world.with(|w| {
+        w.lose_answer = true;
+        w.old_list = Some(Vec::new());
+    });
+    rig.until_state(State::Waiting);
+    rig.world.with(|w| w.old_list = None);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::UnknownRegistration));
+    assert_eq!(rig.world.count("start"), 1);
+    assert_eq!(rig.world.count("remove"), 0);
+}
+
+#[test]
+fn github_gets_30_seconds_to_remove_a_finished_runner() {
+    for (removal_time, removals) in [(20, 0), (25, 0), (60, 1)] {
+        let mut rig = resumed("self-removal");
+        rig.until_state(State::Accepting);
+        rig.world.with(|w| {
+            w.removal_time = secs(removal_time);
+            w.queued = 1;
+        });
+        // The job is so short that no check sees it.
+        rig.world.assign();
+        rig.world.finish();
+        rig.until("gone", |rig| rig.state() == State::Retiring);
+        let gone = now(&rig);
+        rig.until("released", |rig| {
+            if rig.world.count("remove") == 1 {
+                assert!(now(rig) >= gone + 30);
+            }
+            !rig.service.as_ref().unwrap().status().occupied
+        });
+        assert_eq!(rig.world.count("remove"), removals, "{removal_time}");
+        if removals == 0 {
+            assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+        }
+    }
+}
+
+#[test]
+fn a_runner_has_120_seconds_to_come_online_and_300_to_exit() {
+    let mut rig = resumed("online");
+    rig.world.with(|w| w.never_online = true);
+    rig.until("registered", |rig| rig.world.count("register") == 1);
+    let start = now(&rig);
+    rig.until_state(State::Draining);
+    assert_eq!(now(&rig) - start, 120);
+
+    let mut rig = resumed("exit");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.runners.clear());
+    let inspected = rig.world.count("inspect");
+    rig.until("missed", |rig| rig.world.count("inspect") > inspected);
+    let start = now(&rig);
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::WorkerLingers)
+    });
+    assert_eq!(now(&rig) - start, 300);
 }
