@@ -174,8 +174,9 @@ impl<'t> Config<'t> {
 
         // Each route leads to one entry. A candidate's labels must lead to its
         // own runner. Nothing checks a further label against the listing, and a
-        // job that asks for a missing one would wait. A fallback's labels must never lead to a
-        // local runner. It takes a job without `self-hosted` too if they fit.
+        // job that asks for a missing one would wait. A fallback's labels must
+        // never lead to a local runner. It takes a job without `self-hosted`
+        // too if they fit.
         let candidate = |id: &str| self.bindings.iter().find(|b| b.candidate == id);
         let used = self.runs_on.iter();
         let local: BTreeSet<String> = used

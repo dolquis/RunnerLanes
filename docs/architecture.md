@@ -38,7 +38,7 @@ The [selector's local-only mode](selector.md#queue-in-local-only-mode) has its o
 
 ## Planned integration
 
-The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline. The hosted selector exists as a [reusable workflow](selector.md) that is tested with synthetic data only. The other parts are proposals.
+The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline. The hosted selector exists as a [reusable workflow](selector.md) that is tested with synthetic data only. The slot and recovery rules of the local agent exist as a [library](host-supervisor.md) without an adapter or a service. The other parts are proposals.
 
 | Layer | Responsibility | Failure behavior |
 | --- | --- | --- |

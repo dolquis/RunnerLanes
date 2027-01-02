@@ -49,3 +49,11 @@ Save a record before every action and free the slot only after the worker, the r
 Register before a job is known, because the selector chooses only runners that are online. Compare the destination with the policy before the management credential is read, and make no exception for a cleanup. GitHub tells only with that credential whether the repository is private, so check this next, right before each registration and label. Check the job in the runner's hook. A refused job fails instead of moving to a hosted runner.
 
 Recovery can therefore need a person. One damaged file, an unknown registration or a repository that was deleted from the policy too early closes the machine until someone finds out what still exists. A later change of the format needs a migration.
+
+## ADR-007. Build the selector from source in a reusable workflow
+
+The selector needs a credential that the jobs of the caller must not see. An action would run inside a job of the caller. A published binary would need signing, a release process and a second version to pin.
+
+Offer a reusable workflow with its own job and rights. Each call builds the program from the revision of the workflow itself, so one commit SHA pins both. The program uses only the root workspace and the `curl` and `jq` of a fixed runner image.
+
+Every call pays for a checkout and a build. Both stay outside the time limit of the selection. A call stops without a decision if the build breaks, and a caller in automatic mode then uses hosted runners. Review the runner image before changing it, because the tools come from there.

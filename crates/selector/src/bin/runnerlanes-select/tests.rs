@@ -302,6 +302,9 @@ mod linux {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
+    /// A busy machine may need a moment to stop a program.
+    const MARGIN: Duration = Duration::from_secs(1);
+
     const CONFIG: &str = r#"{"version":1,
         "repositories":[{"id":7,"trust_domain":"domain-a"}],
         "candidates":[{"id":"pc-windows","target":"windows-x64","repository":7,
@@ -408,14 +411,18 @@ mod linux {
 
         /// Make `jq` hang when it runs a program that contains `text`.
         fn slow_jq(mut self, text: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
+            let source = self.server.directory.join("jq.sh");
             let path = self.server.directory.join("jq");
             let script = format!(
                 "#!/bin/sh\ncase \"$3\" in *'{text}'*) exec /bin/sleep 20;; esac\n\
                  exec /usr/bin/jq \"$@\"\n"
             );
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(&source, script).unwrap();
+            // Linux refuses to run a file that is open for writing. If this
+            // process wrote it, a child of another test could still hold it.
+            let mut install = Command::new("/usr/bin/install");
+            install.args(["-m", "755"]).args([&source, &path]);
+            assert!(install.status().unwrap().success());
             self.jq = Box::leak(path.to_str().unwrap().to_owned().into_boxed_str());
             self
         }
@@ -544,7 +551,7 @@ mod linux {
             };
             assert_eq!(seen.requests.len(), 2 + pages, "{scenario}");
             assert!(
-                seen.took < AUTO_BUDGET + Duration::from_millis(250),
+                seen.took < AUTO_BUDGET + MARGIN,
                 "{scenario} {:?}",
                 seen.took
             );
@@ -653,8 +660,7 @@ mod linux {
     #[ignore = "needs curl, jq, openssl and python3"]
     fn reading_local_data_counts_toward_the_budget() {
         // The event program names the author, the configuration program `runs_on`.
-        // A busy machine may need a moment to stop `jq`.
-        let limit = AUTO_BUDGET + Duration::from_secs(1);
+        let limit = AUTO_BUDGET + MARGIN;
         let seen = Batch::new("one").slow_jq(".pull_request.user").run();
         assert_eq!(seen.result, hosted("timed_out"));
         assert!(seen.requests.is_empty() && seen.took < limit);
@@ -663,6 +669,14 @@ mod linux {
         let started = Instant::now();
         assert!(batch.step(Step::Admit).is_err());
         assert!(batch.output().is_empty() && started.elapsed() < limit);
+
+        // The second step reads the configuration again. Here no time is left.
+        let batch = Batch::new("one");
+        let facts = Facts::from_event("pull_request", "7 private 7 User").unwrap();
+        let state = facts.at_best().save(uptime().unwrap() - AUTO_BUDGET);
+        fs::write(batch.server.directory.join("runnerlanes-facts"), state).unwrap();
+        assert!(batch.step(Step::List).is_err());
+        assert_eq!((batch.output(), batch.requests()), (String::new(), 0));
     }
 
     #[test]

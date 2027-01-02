@@ -1,6 +1,6 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library](selector.md) that turns a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library and workflow](selector.md) that turn a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. The workflow is tested with synthetic data only, and the supervisor library has no adapter or service. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 

@@ -1,6 +1,10 @@
 # Security
 
-The current prototype consists of offline libraries for placement, for trust and secrecy checks, for route selection and for [owning a machine's single slot](docs/host-supervisor.md). They need no tokens and open no credential store. The slot library has no adapter, so it cannot register a runner. Do not connect it to a real runner before the [job check](docs/host-supervisor.md#check-the-assigned-job) is installed. The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
+The current prototype consists of offline libraries for placement, for trust and secrecy checks, for route selection and for [owning a machine's single slot](docs/host-supervisor.md). They need no tokens and open no credential store. The slot library has no adapter, so it cannot register a runner. Do not connect it to a real runner before the [job check](docs/host-supervisor.md#check-the-assigned-job) is installed.
+
+The prototype also has a [reusable workflow](docs/selector.md#how-the-token-is-protected) for private repositories. It is tested with synthetic data only. It uses two tokens. The job's own token looks up the run and the repository. The caller supplies a second, read-only token for the runner list, and the workflow uses it only after it has admitted the request.
+
+The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
 
 Keep public and untrusted workflows off personal machines. Restrict any future local pilot to trusted workflows in a dedicated private repository. Everyone who can push a branch there is trusted to run code on the local machines, so grant write access only to people you would give that ability. Requests from forks and bots must never reach them. Repository visibility alone does not establish trust. Never run pull request code in a privileged selector or expose management credentials to build steps.
 
