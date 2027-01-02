@@ -184,7 +184,10 @@ fn the_guide_and_ci_use_the_same_expressions() {
         assert_eq!(line(&caller, start), here(line(&guide, start)));
     }
     assert!(!job(&ci, "lint").contains("needs"));
-    assert_eq!(line(&job(&ci, "package"), "needs: "), "needs: linux");
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "package"));
+    for start in ["needs: ", "if: "] {
+        assert_eq!(line(&caller, start), line(&guide, start));
+    }
 }
 
 /// The words between brackets or after a colon.
@@ -204,7 +207,18 @@ fn the_guide_starts_independent_checks_together() {
     assert_eq!(line(&linux, "if: "), line(&tests, "if: "));
     assert_eq!(line(&tests, "fail-fast: "), "fail-fast: false");
     assert!(!job(&example, "lint").contains("needs"));
-    assert_eq!(line(&job(&example, "package"), "needs: "), "needs: linux");
+}
+
+// Without a condition, a failed selection skips the job although its check
+// succeeded on the hosted fallback.
+#[test]
+fn a_dependent_job_in_the_guide_looks_only_at_its_own_check() {
+    let package = job(&example(), "package");
+    assert_eq!(line(&package, "needs: "), "needs: linux");
+    assert_eq!(
+        line(&package, "if: "),
+        "if: ${{ !cancelled() && needs.linux.result == 'success' }}"
+    );
 }
 
 #[test]

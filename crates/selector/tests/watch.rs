@@ -124,6 +124,23 @@ fn a_job_that_started_or_ended_keeps_its_result() {
 }
 
 #[test]
+fn other_jobs_of_the_run_do_not_count() {
+    let other = Job {
+        check: "lint",
+        status: "completed",
+        conclusion: Some("failure"),
+        ..JOB
+    };
+    for (jobs, verdict) in [
+        (&[other, JOB][..], NOTIFY),
+        (&[JOB, other], NOTIFY),
+        (&[other], Verdict::NotReady),
+    ] {
+        assert_eq!(judge(Lookup { jobs, ..LATE }), verdict, "{jobs:?}");
+    }
+}
+
+#[test]
 fn a_contradiction_proves_nothing() {
     assert_eq!(WATCHED.judge(None, false), Verdict::Unknown);
     for (status, conclusion) in [

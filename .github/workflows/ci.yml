@@ -326,6 +326,7 @@ jobs:
   package:
     name: Example of a dependent check
     needs: linux
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

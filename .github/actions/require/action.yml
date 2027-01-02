@@ -12,7 +12,7 @@ inputs:
     description: IDs of all checks in the configuration, separated by spaces
     required: true
   hosted:
-    description: IDs of other jobs that must succeed, separated by spaces
+    description: IDs of the jobs that must succeed and are neither the selection, a check nor a split, separated by spaces
     default: ''
   unneeded:
     description: IDs of checks and other jobs that this run may skip, separated by spaces

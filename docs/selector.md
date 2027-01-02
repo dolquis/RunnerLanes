@@ -186,6 +186,7 @@ jobs:
   # Waits for another check, so it is not part of the selection.
   package:
     needs: linux
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - run: echo "the check"
@@ -204,6 +205,8 @@ jobs:
 ```
 
 The checks in the configuration are [one batch](architecture.md#how-a-batch-is-placed) that can start together, so their jobs need only `select`. Keep a job that waits for a check out of the configuration and run it on a hosted runner. In the batch, it would hold a place on a machine while it waits, and its route would be old when it starts.
+
+Give a job that waits for a check a condition like the one of `package`. Without it, GitHub [skips the job after a failure anywhere in its chain of `needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds). A failed `select` job would then skip `package` and fail `required`, although `linux` succeeded on its hosted fallback.
 
 | Outputs of `select` | Meaning | What the caller does |
 | --- | --- | --- |
@@ -233,7 +236,7 @@ The [action](../.github/actions/require/action.yml) compares the jobs in `needs`
 
 - **Named job**: Give the job the ID of its check. Use only letters, digits, hyphens and underscores in such an ID, and begin it with a letter.
 - **Split**: Give each part its own check in the configuration, so that the parts can go to different machines. The last step of each part sets one output. Its name is the check ID and its value is `strategy.job-total`. Declare every output at the job. A repeated part overwrites an output, so there are fewer outputs than parts and `required` fails. Take the part's number from `strategy.job-index`, as the example does, so that the parts always cover the whole suite.
-- **`hosted`**: List every other job in `needs`, separated by spaces.
+- **`hosted`**: List the remaining jobs in `needs`, such as `lint` and `package`, separated by spaces. Leave out `select`, the named jobs and the jobs of splits, because `required` already knows them.
 - **`unneeded`**: If a job decides which checks a change needs, pass the IDs of the others here, separated by spaces, and list that job in `hosted`. These checks may then be skipped or have no job, but they must not fail or be canceled. By default, no job may be skipped. If a whole split is skipped, name its parts and its job, such as `tests-1 tests-2 tests`. Also name a job from `hosted` that is skipped because it waits for one of these checks. An ID that is wrongly in this list hides a missing check, and nothing else reports it. The selector does not know this list and still gives these checks a route.
 
 GitHub keeps the results of the other jobs if you rerun only some of them. `required` counts a success from an earlier attempt, because the run and its commit are the same.
@@ -262,6 +265,7 @@ The log of `required` shows the `needs` context. It contains `routes` with the I
 - For `pull_request` events, the workflow definition comes from the pull request. Anyone who can push to the repository can change the pinned SHA or the policy. People with that access are [trusted by design](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository). A bot with push access is not, but it could write a workflow that skips the guard. Pinning does not prevent this, so do not give bots that access where the credential is available. There is a second reason. The guard refuses a run that a bot's push started. If a person then closes and reopens the pull request, the new run names only people, and the bot's commit can reach a local machine.
 - The age of a response depends on the runner's clock. If that clock is slow by as much as a response is old, the response looks new. The lookup before the listing exposes a clock that is more than a second behind, and the selection then stops with `stale` before it lists any runner.
 - It is not confirmed on the real service what a partial rerun of a matrix passes on. If the outputs of the earlier parts are missing, `required` fails, and you have to rerun all jobs.
+- Do not use `continue-on-error` in a job that `required` has to judge. A job [passes even though such a step failed](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepscontinue-on-error). If the whole job has the setting, GitHub does not document which result the job passes on after a failure, and `required` could count it as a success.
 - The program does not compare the `target` of a fallback with its labels. A `linux-x64` fallback with `windows-2025` is accepted, and the check then runs on the wrong system.
 - If the selection stops before a decision, nothing has checked the configuration. The caller then uses the fallback entries as they are.
 - Redaction in logs is [not guaranteed](https://docs.github.com/en/actions/reference/security/secure-use). The log of a job on a local runner also names its machine. People who can read the logs of the private repository can see these names.

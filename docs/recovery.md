@@ -30,17 +30,17 @@ A job can start at any time while you look at it. Another run may simply have en
 
 ## Rerun on hosted runners
 
-Use this only for a check that did not start. Keep a failed test and a deliberate cancellation as they are.
+Use this only for a check that did not start. Keep a failed test and a deliberate cancellation as they are. If you stop before the end, undo step 1. Undo step 7 as well if you got that far.
 
 1. **Stop new work.** Remove the acceptance label from the runner, or stop the runner if it is idle. Otherwise the machine can take the job while you continue.
 2. **Look again.** Confirm that the attempt and the commit are the same and that the job is still in the queue. Stop here if it started.
-3. **Check the commit.** The run must belong to the newest commit of the pull request. Leave an older one and use the run of the newer commit.
+3. **Check the commit.** The run must belong to the newest commit of the pull request. Leave an older one and use the run of the newer commit. For a run without a pull request, compare with the newest commit of its branch.
 4. **Check the effects.** Look at every job of the run that started, not only at the one that did not. If one of them publishes, deploys or changes something, decide whether it can stop now and run again. If it cannot, do not cancel the run. Undo the first step and make the machine available, so that the job can start there.
 5. **Cancel the run** in the web interface.
 6. **Confirm that it stopped.** Every job of the attempt must be completed. If another job started in the meantime, check its effects as well. If a job ran on a local machine, confirm on that machine that its processes have ended. GitHub [ends a canceled job by itself after five minutes](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation), so a completed job does not prove that a sleeping machine stopped.
-7. **Switch to hosted runners.** Write down the value of the repository variable `RUNNERLANES_MODE` and set it to `hosted_only`. Until you change it back, this applies to every run of the repository.
+7. **Switch to hosted runners.** Write down the value of the repository variable `RUNNERLANES_MODE` and set it to `hosted_only`. Until you change it back, this applies to every run of the repository. If it is already `hosted_only`, find out whether somebody else is recovering a run. In that case, do not write `hosted_only` down as the value to restore, and agree on who changes it back after both runs have their routes.
 8. **Choose "Re-run all jobs".** Do not choose "Re-run failed jobs". It [keeps the outputs of the jobs that it leaves out](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). The `select` job would not run again, and the check would get the same local route.
-9. **Confirm the routes.** In the summary of the new attempt, every reason must be `hosted_only`. If one is not, cancel the run, confirm again that it stopped, then close and reopen the pull request. [This starts a new run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows). Check its routes in the same way.
+9. **Confirm the routes.** In the summary of the new attempt, every reason must be `hosted_only`. If one is not, cancel the run, confirm again that it stopped, then close and reopen the pull request. [This starts a new run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows). Check its routes in the same way. A run without a pull request needs a new commit instead.
 10. **Change back.** After the checks have their routes, restore the value of `RUNNERLANES_MODE`. Accept work on the machine again when you know why the check did not start.
 
 Step 9 is necessary because GitHub does not document whether a rerun uses the new value of a variable. A run that somebody starts by hand with `workflow_dispatch` is no replacement, because it [does not satisfy a required check](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks).
