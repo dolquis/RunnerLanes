@@ -27,7 +27,8 @@ pub struct Check<'a> {
     pub candidates: &'a [&'a str],
     /// An ID from [`Policy::fallbacks`].
     pub fallback: &'a str,
-    /// A larger value is more important. Placement does not use this yet.
+    /// A larger value is more important. It decides which checks get a local
+    /// slot when there are too few, never how many checks run locally.
     pub priority: u8,
 }
 
@@ -100,8 +101,14 @@ impl<'a> Policy<'a> {
     }
 }
 
+impl<'a> ValidPolicy<'a> {
+    pub(crate) fn definition(&self) -> &Policy<'a> {
+        &self.0
+    }
+}
+
 impl Check<'_> {
-    fn runs_on(&self, environment: &Environment<'_>) -> bool {
+    pub(crate) fn runs_on(&self, environment: &Environment<'_>) -> bool {
         self.target == environment.target
             && self
                 .capabilities

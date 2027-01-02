@@ -9,8 +9,29 @@ The [planner](../crates/planner/src/lib.rs) takes an ordered list of targets and
 * A host is a physical machine with a stable ID. An empty target list means unavailable. Empty IDs or duplicates after trimming and ASCII case folding send the batch to Hosted.
 * A compatible edge requires the exact OS and architecture. The planner can reassign an earlier job to a different compatible host. Each physical host appears in at most one local result.
 * Results follow job order. `Hosted` denotes the caller's compatible fallback, not a GitHub label. Reject an invalid fallback configuration before dispatch.
-* A [policy](../crates/planner/src/policy.rs) is the trusted, versioned definition of checks, allowed candidates and hosted fallbacks. It holds no live availability. Validation returns a distinct error for an unknown version, a blank or duplicate ID, an undefined reference or an incompatible fallback. These errors are separate from the Hosted result for ambiguous physical IDs. `plan` does not read a policy yet.
 * The objective is maximum local job count in a single snapshot. This model does not predict the fastest finish or coordinate concurrent workflow runs.
+
+### Checks with a policy
+
+`plan_checks` adds named checks, allowed candidates and reasons to the same placement model. It is a separate entry point. `plan` keeps its behavior.
+
+* A [policy](../crates/planner/src/policy.rs) is the trusted, versioned definition of checks, local candidates and hosted fallbacks. It holds no live availability. Validation runs before placement and returns a distinct error for an unknown version, a blank or duplicate ID, an undefined reference or an incompatible fallback. An invalid policy never turns into a Hosted result.
+* A [snapshot](../crates/planner/src/checks.rs) lists physical machines and the candidate IDs each one accepts now. It binds candidates to machines, so the policy does not name machines. Candidates on one machine share its single slot.
+* A candidate ID means one environment on one machine. If two machines offer the same candidate, or a machine ID is ambiguous as described above, the whole batch goes to Hosted. A repeat on the same machine has no effect. Candidate IDs the policy does not define are ignored.
+* A check uses only its allowed candidates with the exact target and every required capability. An allowed candidate that does not fit is skipped. It is not a policy error.
+* The local count is always the maximum for the snapshot. When slots run short, checks with a larger priority value are placed first and ties follow policy order. Priority does not decide which machine a check gets. Machines are tried in snapshot order.
+* The result has one decision per check in policy order. It carries the candidate or fallback ID from the policy and one reason. Machine IDs are never returned.
+
+The first matching reason applies.
+
+| Reason | Meaning |
+| --- | --- |
+| `HostedOnly` | The caller disabled local placement |
+| `AmbiguousInventory` | The snapshot cannot prove which machines or candidates are distinct |
+| `Assigned` | The check has a local slot |
+| `NoCandidate` | No allowed candidate has the required target and capabilities |
+| `NotAccepting` | Suitable candidates exist, but none is accepting. Stopped, busy and stale machines are not told apart |
+| `SlotTaken` | Every machine accepting a suitable candidate is used by another check |
 
 ## Planned integration
 
