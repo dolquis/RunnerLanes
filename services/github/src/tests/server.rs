@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Request {
@@ -155,11 +155,20 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the thread, so that it sees the flag.
-        let _ = TcpStream::connect(self.base.trim_start_matches("http://"));
-        let result = self.thread.take().unwrap().join();
+        // Wake the thread, so that it sees the flag. This fails while the system has
+        // no free port. Then leave the thread behind instead of waiting for ever.
+        let address = self.base.trim_start_matches("http://");
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut awake = TcpStream::connect(address).is_ok();
+        while !awake && Instant::now() < end {
+            thread::sleep(Duration::from_millis(50));
+            awake = TcpStream::connect(address).is_ok();
+        }
+        let result = awake.then(|| self.thread.take().unwrap().join());
         if !thread::panicking() {
-            result.expect("the synthetic API failed");
+            result
+                .expect("no connection to the synthetic API")
+                .expect("the synthetic API failed");
         }
     }
 }
