@@ -18,25 +18,40 @@ class CheckoutTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
-    def test_separate_homes_and_existing_settings(self):
-        names = set()
-        for label in ("left", "right"):
-            root = self.root / label
-            root.mkdir()
-            (root / ".git").touch()
-            (root / "scripts").mkdir()
-            setup.prepare_serena(root)
-            home = root / ".serena/home"
-            self.assertEqual(setup.local_env(root)["SERENA_HOME"], str(home))
-            project = root / ".serena/project.yml"
-            text = project.read_text(encoding="utf-8")
-            self.assertIn('["rust", "python"]', text)
-            names.add(text.splitlines()[0])
-            for file in (project, home / "serena_config.yml"):
-                file.write_text("preserve", encoding="utf-8")
-                setup.prepare_serena(root)
-                self.assertEqual(file.read_text(encoding="utf-8"), "preserve")
-        self.assertEqual(len(names), 2)
+    def test_setup_and_clients_leave_serena_unconfigured(self):
+        (self.root / ".git").touch()
+        for args in ([], ["setup"], ["codex"], ["claude"]):
+            with (
+                self.subTest(args=args),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(sys, "argv", ["worktree_setup.py", *args]),
+                patch.object(setup, "checkout", return_value=self.root),
+                patch.object(setup, "cargo_dirs") as validate,
+                patch.object(setup, "sync_graph") as sync,
+                patch.object(setup.subprocess, "call", return_value=0) as launch,
+                patch.object(setup.subprocess, "run") as run,
+            ):
+                self.assertEqual(setup.main(), 0)
+                env = validate.call_args.args[1]
+                self.assertNotIn("SERENA_HOME", env)
+                self.assertFalse((self.root / ".serena").exists())
+                sync.assert_called_once_with(self.root, env)
+                run.assert_not_called()
+                if args in (["codex"], ["claude"]):
+                    launch.assert_called_once_with(args, cwd=self.root, env=env)
+                else:
+                    launch.assert_not_called()
+
+    def test_removed_index_action_fails_before_checkout(self):
+        with (
+            patch.object(sys, "argv", ["worktree_setup.py", "index"]),
+            patch.object(sys, "stderr"),
+            patch.object(setup, "checkout") as checkout,
+            self.assertRaises(SystemExit) as error,
+        ):
+            setup.main()
+        self.assertEqual(error.exception.code, 2)
+        checkout.assert_not_called()
 
     def test_child_ignores_inherited_output_and_project_paths(self):
         overrides = {"CARGO_TARGET_DIR": "outside", "CARGO_BUILD_BUILD_DIR": "outside"}
@@ -70,14 +85,8 @@ class CheckoutTests(unittest.TestCase):
                 )
 
     def test_reject_linked_state_before_initialization(self):
-        (self.root / ".git").touch()
         shared = self.root / "shared"
         shared.write_text("preserve", encoding="utf-8")
-        config = self.root / ".serena" / "home" / "serena_config.yml"
-        config.parent.mkdir(parents=True)
-        config.hardlink_to(shared)
-        with self.assertRaisesRegex(ValueError, "serena_config"):
-            setup.prepare_serena(self.root)
         db = self.root / ".codegraph/codegraph.db"
         db.parent.mkdir()
         db.hardlink_to(shared)

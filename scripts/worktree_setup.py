@@ -1,7 +1,6 @@
 """Prepare the current trusted RunnerLanes checkout without changing global settings."""
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -15,19 +14,6 @@ CHECKS = {
     "test": "cargo test --workspace --all-targets --locked --offline",
     "example": "cargo run --locked --offline --example one_pr",
 }
-IGNORED = [
-    "**/target/**",
-    ".codegraph/**",
-    ".context-mode/**",
-    ".ctx/**",
-    ".claude/worktrees/**",
-    ".worktrees/**",
-    "**/__pycache__/**",
-    ".serena/**",
-    "CLAUDE.local.md",
-    "AGENTS.override.md",
-]
-PROMPT = "Read AGENTS.md and docs/agent-tooling.md. Check the active checkout before symbol work. Use synthetic input and keep the planner offline. Never share mutable indexes or build outputs across worktrees."
 
 
 def output(*args):
@@ -42,7 +28,6 @@ def checkout():
     ):
         raise ValueError("Run from the RunnerLanes worktree root.")
     for directory in (
-        ".serena",
         ".codegraph",
         ".context-mode",
         "target",
@@ -70,9 +55,6 @@ def local_env(root):
         env.pop(key, None)
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", CODEGRAPH_TELEMETRY="0")
     env["CLAUDE_PROJECT_DIR"] = env["CONTEXT_MODE_PROJECT_DIR"] = str(root)
-    # Linked worktrees must not add temporary registrations to the user's Serena registry.
-    if (root / ".git").is_file():
-        env["SERENA_HOME"] = str(root / ".serena" / "home")
     return env
 
 
@@ -86,40 +68,6 @@ def local_file(path):
     if links != 1 or path.is_dir():
         raise ValueError(f"Refusing a shared or invalid {path.name}")
     return path
-
-
-def prepare_serena(root):
-    folder = root / ".serena"
-    folder.mkdir(exist_ok=True)
-    config = local_file(folder / "project.yml")
-    if (root / ".git").is_file():
-        home = folder / "home"
-        if home.resolve() != home or home.is_symlink():
-            raise ValueError("Refusing a redirected Serena home.")
-        home.mkdir(exist_ok=True)
-        settings = local_file(home / "serena_config.yml")
-        if not settings.exists():
-            with settings.open("x", encoding="utf-8", newline="\n") as stream:
-                stream.write(
-                    "web_dashboard: false\nweb_dashboard_open_on_launch: false\nprojects: []\n"
-                )
-    if config.is_file():
-        return
-    suffix = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
-    languages = ["rust"]
-    if (root / "scripts").is_dir():
-        languages.append("python")
-    fields = {
-        "project_name": f"RunnerLanes-{suffix}",
-        "language_servers": languages,
-        "ignore_all_files_in_gitignore": True,
-        "ignored_paths": IGNORED,
-        "encoding": "utf-8",
-        "initial_prompt": PROMPT,
-    }
-    with config.open("x", encoding="utf-8", newline="\n") as stream:
-        for key, value in fields.items():
-            stream.write(f"{key}: {json.dumps(value)}\n")
 
 
 def cargo_dirs(root, env):
@@ -207,7 +155,7 @@ def main():
         "action",
         nargs="?",
         default="setup",
-        choices=["setup", "index", "check", *CHECKS, "codex", "claude"],
+        choices=["setup", "check", *CHECKS, "codex", "claude"],
     )
     args = parser.parse_args()
     root = checkout()
@@ -217,24 +165,6 @@ def main():
         names = CHECKS if args.action == "check" else [args.action]
         for name in names:
             subprocess.run(CHECKS[name].split(), cwd=root, env=env, check=True)
-        return 0
-    prepare_serena(root)
-    if args.action == "index":
-        subprocess.run(
-            [
-                "serena",
-                "project",
-                "index",
-                ".",
-                "--log-level",
-                "WARNING",
-                "--timeout",
-                "30",
-            ],
-            env=env,
-            check=True,
-            timeout=240,
-        )
         return 0
     sync_graph(root, env)
     if args.action in ("codex", "claude"):

@@ -5,7 +5,7 @@
 //! produce distinct paths, including on file systems that ignore case, because
 //! unusual labels are refused instead of being rewritten.
 
-use crate::trust::Admitted;
+use crate::trust::{Admitted, Eligible};
 use crate::{Destination, Os};
 use std::fmt;
 use std::path::PathBuf;
@@ -69,6 +69,28 @@ pub fn areas(
     placement: &Placement<'_>,
     work_number: u64,
 ) -> Result<Areas, InvalidLabel> {
+    let (repository, trust_domain) = (admitted.repository(), admitted.trust_domain());
+    paths(repository, trust_domain, placement, work_number)
+}
+
+/// Choose the directories for a runner that is registered before its job is
+/// known. The result equals that of [`areas`] for a request from the same
+/// repository.
+pub fn registration_areas(
+    eligible: &Eligible<'_>,
+    placement: &Placement<'_>,
+    work_number: u64,
+) -> Result<Areas, InvalidLabel> {
+    let (repository, trust_domain) = (eligible.repository(), eligible.trust_domain());
+    paths(repository, trust_domain, placement, work_number)
+}
+
+fn paths(
+    repository: u64,
+    trust_domain: &str,
+    placement: &Placement<'_>,
+    work_number: u64,
+) -> Result<Areas, InvalidLabel> {
     if !is_label(placement.slot) {
         return Err(InvalidLabel::Slot);
     }
@@ -88,11 +110,11 @@ pub fn areas(
         Arch::X64 => "x64",
         Arch::Arm64 => "arm64",
     };
-    let repository = admitted.repository().to_string();
+    let repository = repository.to_string();
     let key: PathBuf = [
         "v1",
         &repository,
-        admitted.trust_domain(),
+        trust_domain,
         placement.slot,
         destination,
         os,
@@ -109,8 +131,9 @@ pub fn areas(
     })
 }
 
-/// Accept lowercase names that mean the same directory on every platform.
-pub(crate) fn is_label(text: &str) -> bool {
+/// Accept lowercase names that mean the same directory on every platform. A
+/// slot name has to pass this before it is saved anywhere.
+pub fn is_label(text: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b);
     let stem = text.split('.').next().unwrap_or_default();
     let device = matches!(stem, "con" | "prn" | "aux" | "nul")

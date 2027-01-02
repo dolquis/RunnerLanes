@@ -4,7 +4,7 @@
 //! never print the text they examine.
 
 use runnerlanes_guard::environment::{Allowlist, Problem, Source::*};
-use runnerlanes_guard::handoff::JitConfig;
+use runnerlanes_guard::handoff::{InvalidHook, JitConfig, JobHook};
 use runnerlanes_guard::secrecy::{Redactor, Secret};
 use runnerlanes_guard::{Destination, Os};
 use std::collections::BTreeMap;
@@ -12,10 +12,12 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::panic;
+use std::path::Path as FilePath;
 use std::process::{Command, Stdio};
 
 const ROLE: &str = "WORKER_ROLE";
 const JIT_VARIABLE: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
+const HOOK_VARIABLE: &str = "ACTIONS_RUNNER_HOOK_JOB_STARTED";
 
 fn here() -> Os {
     if cfg!(windows) {
@@ -91,6 +93,11 @@ fn child_process() {
             let same = env::var_os(JIT_VARIABLE).unwrap().as_encoded_bytes() == expected;
             let in_arguments = env::args_os().any(|a| a.as_encoded_bytes() == expected);
             writeln!(out, "\nreceived={same} in_arguments={in_arguments}").unwrap();
+        }
+        "hooked" => {
+            let config = env::var_os(JIT_VARIABLE).is_some();
+            let hook = env::var_os(HOOK_VARIABLE).is_some_and(|hook| hook == *hook_path());
+            writeln!(out, "\nconfig={config} hook={hook}").unwrap();
         }
         // A receiver that leaves without reading.
         "gone" => std::process::exit(4),
@@ -175,6 +182,13 @@ fn other_registration_material_is_refused() {
         "ew0JJJJJ",
     ] {
         assert!(JitConfig::new(text).is_ok());
+    }
+    // Only the length differs.
+    for (length, accepted) in [(30_000, true), (30_004, false)] {
+        let text = format!("ey{}", "J".repeat(length - 2));
+        assert_eq!(JitConfig::new(&text).is_ok(), accepted, "{length}");
+        let received = JitConfig::receive(text.as_bytes());
+        assert_eq!(received.is_ok(), accepted, "{length}");
     }
 }
 
@@ -425,4 +439,61 @@ fn debug_output_of_an_environment_omits_values() {
     let rules = Allowlist::new(Os::Linux, Destination::Guest, &rules).unwrap();
     let built = rules.build([], &Redactor::new([])).unwrap();
     assert_eq!(format!("{built:?}"), r#"["LANG"]"#);
+}
+
+fn hook_path() -> &'static FilePath {
+    FilePath::new(if cfg!(windows) {
+        r"C:\synthetic\check.ps1"
+    } else {
+        "/synthetic/check.sh"
+    })
+}
+
+#[test]
+fn the_runner_gets_the_hook_only_through_its_own_entry() {
+    let hook = JobHook::new(hook_path()).unwrap();
+    let redactor = Redactor::new([]);
+    let run = |start: &dyn Fn(Command) -> std::process::Child| {
+        let output = start(child("hooked", &redactor)).wait_with_output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    let text = run(&|command| jit().start_with_hook(command, &hook).unwrap());
+    assert!(text.contains("\nconfig=true hook=true"));
+    let text = run(&|command| jit().start(command).unwrap());
+    assert!(text.contains("\nconfig=true hook=false"));
+
+    let rules = [(HOOK_VARIABLE, Fixed("x"))];
+    let error = Allowlist::new(here(), Destination::Native, &rules).err();
+    assert_eq!(error.unwrap().problem, Problem::ManagementName);
+}
+
+#[test]
+fn a_hook_needs_an_absolute_path_to_a_supported_script() {
+    let absolute = hook_path();
+    for path in [
+        FilePath::new("check.sh").to_owned(),
+        FilePath::new("").to_owned(),
+        absolute.with_extension(""),
+        absolute.with_extension("cmd"),
+        absolute.join("../check.ps1"),
+        absolute.join("../check.sh"),
+    ] {
+        assert_eq!(JobHook::new(&path), Err(InvalidHook), "{path:?}");
+    }
+    if cfg!(windows) {
+        for path in [
+            r"\\server\share\check.ps1",
+            "//server/share/check.ps1",
+            r"\\?\UNC\server\share\check.ps1",
+            r"\\?\C:\synthetic\check.ps1",
+            r"\\.\C:\synthetic\check.ps1",
+            r"\synthetic\check.ps1",
+            r"C:check.ps1",
+        ] {
+            let result = JobHook::new(FilePath::new(path));
+            assert_eq!(result, Err(InvalidHook), "{path}");
+        }
+    }
+    let hook = JobHook::new(absolute).unwrap();
+    assert_eq!(format!("{hook:?}"), "JobHook(..)");
 }

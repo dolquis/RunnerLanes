@@ -17,3 +17,10 @@ dependencies = [
  "runnerlanes-guard",
  "runnerlanes-planner",
 ]
+
+[[package]]
+name = "runnerlanes-supervisor"
+version = "0.1.0"
+dependencies = [
+ "runnerlanes-guard",
+]

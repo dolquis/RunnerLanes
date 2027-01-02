@@ -23,8 +23,8 @@ Keep the planner pure and add small synthetic tests for routing decisions. Disti
 - Resolve questions against the request, issue, design and existing contracts. Ask before changing external behavior, schema, metrics or acceptance criteria when the answer is still unclear. Discuss new dependencies and integrations first.
 - Use `review-runnerlanes-routing` for planner changes. Review input order, maximum local job count, exact OS and architecture, shared physical slots, and hosted fallback for unavailable or ambiguous inventory. Test with synthetic targets. A trusted inventory is supplied by the caller. The planner never authenticates callers or reserves capacity.
 - Keep real runners, credentials, private names, logs and host paths out of public artifacts. Use GitHub-hosted CI only, with read-only contents and no persisted checkout credentials. Offline checks cannot prove host isolation or safe operation on hardware.
-- Start parallel work in separate trusted Git worktrees. Follow the [worktree setup](docs/agent-tooling.md) before opening clients. Give each worker its own checkout, build output and Serena process. Never retarget another worker's language server. Pass the absolute worktree root as CodeGraph `projectPath`. Bind Context-Mode at launch and use session or worktree search scope.
-- For large changes, trace callers and tests. Use CodeGraph only in an indexed checkout and verify the active project and languages before using Serena. Prefer the GitHub connector when available. Check actual files and test outcomes.
+- Start parallel work in separate trusted Git worktrees. Follow the [worktree setup](docs/agent-tooling.md) before opening clients. Give each worker its own checkout and build output. Pass the absolute worktree root as CodeGraph `projectPath`. Bind Context-Mode at launch and use session or worktree search scope.
+- For large changes, trace callers and tests. Use CodeGraph only in an indexed checkout. Prefer the GitHub connector when available. Check actual files and test outcomes.
 
 ## Review and verification
 

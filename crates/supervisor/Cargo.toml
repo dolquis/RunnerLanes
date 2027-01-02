@@ -1,0 +1,13 @@
+[package]
+name = "runnerlanes-supervisor"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+runnerlanes-guard = { path = "../guard" }
+
+[lints.rust]
+unsafe_code = "forbid"
