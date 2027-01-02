@@ -47,10 +47,11 @@ jobs:
           tar -xzf tool.tar.gz cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
           install -Dm755 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny "$RUNNER_TEMP/bin/cargo-deny"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Audit both locked workspaces
+      - name: Audit every locked workspace
         run: |
           cargo deny --locked --manifest-path Cargo.toml check advisories sources
           cargo deny --locked --manifest-path tools/dependencies/Cargo.toml check advisories sources
+          cargo deny --locked --manifest-path services/github/Cargo.toml check advisories sources
 
   coverage:
     name: Planner coverage
@@ -137,6 +138,30 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo test --workspace --all-targets --locked --offline
+
+  github-client:
+    name: GitHub client with a synthetic API
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/github
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the locked dependencies
+        run: cargo fetch --locked
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check the client
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Send requests to a server on this machine
+        run: cargo test --workspace --all-targets --locked --offline
 
   planner:
     strategy:

@@ -1,6 +1,6 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library and workflow](selector.md) that turn a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. The workflow is tested with synthetic data only, and the supervisor library has no adapter or service. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library and workflow](selector.md) that turn a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. A [GitHub client](host-supervisor.md#talk-to-github) registers and removes runners for that library. The workflow and the client are tested with synthetic data only. The supervisor has no operating system adapter or service. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 
@@ -53,7 +53,7 @@ Bind a mutation's request ID to the peer, operation and arguments. A matching re
 
 ## Admission and recovery
 
-The [supervisor library](host-supervisor.md) implements the slot, drain and recovery rules for synthetic adapters. After its own restart, it keeps a runner that is still alive and does not remove the acceptance label while it checks. The reaction to a wake and the power and capacity checks are left to the platform adapters. The guide also lists [which races it closes for the selector](host-supervisor.md#what-this-closes-for-the-selector).
+The [supervisor library](host-supervisor.md) implements the slot, drain and recovery rules. Apart from the GitHub client, its adapters are synthetic. After its own restart, it keeps a runner that is still alive and does not remove the acceptance label while it checks. The reaction to a wake and the power and capacity checks are left to the platform adapters. The guide also lists [which races it closes for the selector](host-supervisor.md#what-this-closes-for-the-selector).
 
 | Event | Service behavior | Evidence before reopening |
 | --- | --- | --- |

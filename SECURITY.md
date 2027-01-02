@@ -1,6 +1,8 @@
 # Security
 
-The current prototype consists of offline libraries for placement, for trust and secrecy checks, for route selection and for [owning a machine's single slot](docs/host-supervisor.md). They need no tokens and open no credential store. The slot library has no adapter, so it cannot register a runner. Do not connect it to a real runner before the [job check](docs/host-supervisor.md#check-the-assigned-job) is installed.
+The current prototype consists of offline libraries for placement, for trust and secrecy checks, for route selection and for [owning a machine's single slot](docs/host-supervisor.md). They need no tokens and open no credential store.
+
+A separate [GitHub client](docs/host-supervisor.md#talk-to-github) can register and remove runners for the slot library with a credential that its caller supplies. It is tested with synthetic data only. No program uses it, and there is no operating system adapter. Do not connect it to a real runner before the [job check](docs/host-supervisor.md#check-the-assigned-job) is installed.
 
 The prototype also has a [reusable workflow](docs/selector.md#how-the-token-is-protected) for private repositories. It is tested with synthetic data only. It uses two tokens. The job's own token looks up the run and the repository. The caller supplies a second, read-only token for the runner list, and the workflow uses it only after it has admitted the request.
 
