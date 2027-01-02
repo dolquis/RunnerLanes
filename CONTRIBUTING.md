@@ -22,11 +22,9 @@ Changes to the [supervisor library](docs/host-supervisor.md) need a synthetic ca
 
 Changes to the [GitHub client](docs/host-supervisor.md#talk-to-github) need a synthetic answer for the success and for each new failure. The client has its own workspace. After [preparing its dependencies](docs/development-tools.ja.md), run the following. Never send a test request to the real service.
 
-```sh
-cargo fmt --all --manifest-path services/github/Cargo.toml -- --check
-cargo clippy --manifest-path services/github/Cargo.toml --all-targets --locked --offline -- -D warnings
-cargo test --manifest-path services/github/Cargo.toml --locked --offline
-```
+- `cargo fmt --all --manifest-path services/github/Cargo.toml -- --check`
+- `cargo clippy --manifest-path services/github/Cargo.toml --all-targets --locked --offline -- -D warnings`
+- `cargo test --manifest-path services/github/Cargo.toml --locked --offline`
 
 The [placement tests](crates/planner/tests/placement_oracle.rs) compare the planner with exhaustive search. The [simulation tests](tools/dependencies/tests/simulation.rs) exercise a test-only runner model and mock API in a separate workspace. See [dependency preparation](docs/development-tools.ja.md) before running those tests offline.
 
