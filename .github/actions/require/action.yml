@@ -1,0 +1,37 @@
+name: Require every check
+description: Fail unless every expected check ran once and succeeded
+# The guide is docs/selector.md. This action has no credential and no checkout.
+inputs:
+  needs:
+    description: The needs context of the calling job as JSON
+    required: true
+  mode:
+    description: The mode that the selection received
+    required: true
+  checks:
+    description: IDs of all checks in the configuration, separated by spaces
+    required: true
+  hosted:
+    description: IDs of the jobs that must succeed and are neither the selection, a check nor a split, separated by spaces
+    default: ''
+  unneeded:
+    description: IDs of checks and other jobs that this run may skip, separated by spaces
+    default: ''
+  select:
+    description: ID of the job that selects the routes
+    default: select
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NEEDS: ${{ inputs.needs }}
+        MODE: ${{ inputs.mode }}
+        CHECKS: ${{ inputs.checks }}
+        HOSTED: ${{ inputs.hosted }}
+        UNNEEDED: ${{ inputs.unneeded }}
+        SELECT: ${{ inputs.select }}
+      run: |
+        verdict=$(jq --null-input --raw-output --from-file "$GITHUB_ACTION_PATH/require.jq")
+        printf '%s\n' "$verdict"
+        [[ "$verdict" == passed ]]

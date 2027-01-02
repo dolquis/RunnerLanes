@@ -141,7 +141,7 @@ fn the_guide_and_ci_use_the_same_expressions() {
     );
     let ci = read(".github/workflows/ci.yml");
     for (name, selection, mode) in [
-        ("caller-with-routes", "selector-auto", "auto"),
+        ("linux", "selector-auto", "auto"),
         ("caller-without-result", "selector-no-result", "auto"),
         ("caller-local-only", "selector-no-result", "local-only"),
         ("caller-after-failure", "selector-unknown-mode", "auto"),
@@ -161,57 +161,127 @@ fn the_guide_and_ci_use_the_same_expressions() {
         assert_eq!(line(&caller, "if: "), here(condition), "{name}");
         assert_eq!(line(&caller, "runs-on: "), here(runs_on), "{name}");
     }
+
+    let here = |text: &str| {
+        text.replace("needs.select.", "needs.selector-auto.")
+            .replace(
+                "vars.RUNNERLANES_MODE",
+                "needs.selector-inputs.outputs.auto",
+            )
+            .replace(
+                "vars.RUNNERLANES_CONFIG",
+                "needs.selector-inputs.outputs.config",
+            )
+    };
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "tests"));
+    for start in ["if: ", "check: ", "runs-on: ", "tests-1: ", "tests-2: "] {
+        assert_eq!(line(&caller, start), here(line(&guide, start)));
+    }
+    let steps = |text: &str| text.split_once("    steps:\n").unwrap().1.trim().to_owned();
+    assert_eq!(steps(&caller), steps(&guide));
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "required"));
+    for start in ["if: ", "mode: ", "checks: "] {
+        assert_eq!(line(&caller, start), here(line(&guide, start)));
+    }
+    assert!(!job(&ci, "lint").contains("needs"));
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "package"));
+    for start in ["needs: ", "if: "] {
+        assert_eq!(line(&caller, start), line(&guide, start));
+    }
+}
+
+/// The words between brackets or after a colon.
+fn list(line: &str) -> Vec<&str> {
+    let (_, words) = line.split_once(": ").unwrap();
+    let words = words.trim_matches(['[', ']']);
+    words.split([',', ' ']).filter(|w| !w.is_empty()).collect()
 }
 
 #[test]
-fn the_required_job_sees_every_outcome() {
-    let required = job(&example(), "required");
+fn the_guide_starts_independent_checks_together() {
+    let example = example();
+    let [linux, tests] = ["linux", "tests"].map(|name| job(&example, name));
+    for check in [&linux, &tests] {
+        assert_eq!(line(check, "needs: "), "needs: select");
+    }
+    assert_eq!(line(&linux, "if: "), line(&tests, "if: "));
+    assert_eq!(line(&tests, "fail-fast: "), "fail-fast: false");
+    assert!(!job(&example, "lint").contains("needs"));
+}
+
+// Without a condition, a failed selection skips the job although its check
+// succeeded on the hosted fallback.
+#[test]
+fn a_dependent_job_in_the_guide_looks_only_at_its_own_check() {
+    let package = job(&example(), "package");
+    assert_eq!(line(&package, "needs: "), "needs: linux");
+    assert_eq!(
+        line(&package, "if: "),
+        "if: ${{ !cancelled() && needs.linux.result == 'success' }}"
+    );
+}
+
+#[test]
+fn every_part_of_the_split_in_the_guide_has_a_route_and_an_output() {
+    let tests = job(&example(), "tests");
+    let parts = list(line(&tests, "check: "));
+    assert_eq!(parts, ["tests-1", "tests-2"]);
+    let fallbacks = parts.iter().map(|part| {
+        assert_eq!(
+            line(&tests, &format!("{part}: ")),
+            format!("{part}: ${{{{ steps.done.outputs.{part} }}}}")
+        );
+        format!("\"{part}\":{{\"id\":\"hosted-linux\"}}")
+    });
+    assert_eq!(
+        line(&tests, "runs-on: "),
+        format!(
+            "runs-on: ${{{{ fromJSON(vars.RUNNERLANES_CONFIG).runs_on[fromJSON(\
+             needs.select.outputs.routes || '{{{}}}')[matrix.check].id] }}}}",
+            fallbacks.collect::<Vec<_>>().join(",")
+        )
+    );
     for text in [
-        "needs: [select, linux]",
+        "INDEX: ${{ strategy.job-index }}",
+        "CHECK: ${{ matrix.check }}",
+        "run: echo \"$CHECK=$TOTAL\" >> \"$GITHUB_OUTPUT\"",
+    ] {
+        assert_eq!(line(&tests, text), text);
+    }
+    assert_eq!(tests.matches("TOTAL: ${{ strategy.job-total }}").count(), 2);
+}
+
+#[test]
+fn the_required_job_in_the_guide_sees_every_other_job() {
+    let example = example();
+    let names = example.lines().filter_map(|line| {
+        let name = line.strip_prefix("  ")?.strip_suffix(':')?;
+        (!name.starts_with([' ', '#'])).then_some(name)
+    });
+    let mut names: Vec<&str> = names.collect();
+    assert_eq!(names.pop(), Some("required"));
+    let required = job(&example, "required");
+    assert_eq!(list(line(&required, "needs: [")), names);
+    for text in [
         "if: always()",
-        "- shell: bash",
-        "MODE: ${{ vars.RUNNERLANES_MODE }}",
-        "ROUTES: ${{ needs.select.outputs.routes }}",
-        "FAILURE: ${{ needs.select.outputs.failure }}",
-        "LINUX: ${{ needs.linux.result }}",
+        "needs: ${{ toJSON(needs) }}",
+        "mode: ${{ vars.RUNNERLANES_MODE }}",
+        "checks: ${{ join(fromJSON(vars.RUNNERLANES_CONFIG).checks.*.id, ' ') }}",
     ] {
         assert_eq!(line(&required, text), text);
     }
-}
 
-/// Run the script of the guide as GitHub does for `shell: bash`.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_required_job_passes_only_if_every_check_ran() {
-    let required = job(&example(), "required");
-    let (_, script) = required.split_once("run: |\n").unwrap();
-    for (mode, routes, failure, linux, passes) in [
-        ("auto", "{}", "", "success", true),
-        ("auto", "", "", "success", true),
-        ("local_only", "{}", "", "success", true),
-        ("local_only", "", "", "success", false),
-        ("AUTO", "", "", "success", false),
-        ("", "", "", "success", false),
-        ("auto", "", "unknown_mode", "success", false),
-        ("auto", "{}", "unknown_mode", "success", false),
-        ("auto", "{}", "", "failure", false),
-        ("auto", "{}", "", "skipped", false),
-        ("auto", "", "", "cancelled", false),
-    ] {
-        let status = std::process::Command::new("bash")
-            .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", script])
-            .envs([
-                ("MODE", mode),
-                ("ROUTES", routes),
-                ("FAILURE", failure),
-                ("LINUX", linux),
-            ])
-            .status()
-            .unwrap();
-        assert_eq!(
-            status.success(),
-            passes,
-            "{mode} {routes} {failure} {linux}"
-        );
-    }
+    // The configuration in the guide has the checks that these jobs cover.
+    let guide = read("docs/selector.md");
+    let (_, config) = guide.split_once("\"checks\": [").unwrap();
+    let (config, _) = config.split_once("\n  ],").unwrap();
+    let ids = config.split("\"id\": \"").skip(1);
+    let mut checks: Vec<&str> = ids.map(|rest| rest.split('"').next().unwrap()).collect();
+    checks.extend(list(line(&required, "hosted: ")));
+    checks.sort_unstable();
+    let split = job(&example, "tests");
+    names.retain(|name| !["select", "tests"].contains(name));
+    names.extend(list(line(&split, "check: ")));
+    names.sort_unstable();
+    assert_eq!(names, checks);
 }

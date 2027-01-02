@@ -38,7 +38,7 @@ The [selector's local-only mode](selector.md#queue-in-local-only-mode) has its o
 
 ## Planned integration
 
-The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline. The hosted selector exists as a [reusable workflow](selector.md) that is tested with synthetic data only. The slot and recovery rules of the local agent exist as a [library](host-supervisor.md). It has a GitHub client that is tested with synthetic data only, but no operating system adapter or service. The other parts are proposals.
+The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline. The hosted selector exists as a [reusable workflow](selector.md), and an [action](selector.md#require-every-check) compares the results with the expected checks. Both are tested with synthetic data only. The slot and recovery rules of the local agent exist as a [library](host-supervisor.md). It has a GitHub client that is tested with synthetic data only, but no operating system adapter or service. The other parts are proposals.
 
 | Layer | Responsibility | Failure behavior |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ The [control-plane proposal](control-plane.md) describes authorization, local co
 | Local agent | Own the shared physical slot, runner lifecycle, guest readiness and safe shutdown across repositories | Stop accepting new work while draining or recovering |
 | CLI and desktop | Show the same state, reasons, active job and estimated wait | Surface stale data and keep local controls available |
 
-A label routes work to a matching runner. It does not reserve that runner. Two concurrent runs can observe the same free slot. The agent must enforce local admission before advertising capacity. The first integration must exercise this race. An assignment that has already queued will not automatically transfer to GitHub-hosted. Provide an explicit hosted rerun after cancellation and verify the earlier attempt has stopped. Never race a second copy of a side-effecting job.
+A label routes work to a matching runner. It does not reserve that runner. Two concurrent runs can observe the same free slot. The agent must enforce local admission before advertising capacity. The first integration must exercise this race. An assignment that has already queued will not automatically transfer to GitHub-hosted. Provide an explicit [hosted rerun](recovery.md#rerun-on-hosted-runners) after cancellation and verify the earlier attempt has stopped. Never race a second copy of a side-effecting job.
 
 ## Planned execution environments
 

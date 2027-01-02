@@ -1,6 +1,6 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library and workflow](selector.md) that turn a runner listing into routes and a [supervisor library](host-supervisor.md) that owns one machine's slot. A [GitHub client](host-supervisor.md#talk-to-github) registers and removes runners for that library. The workflow and the client are tested with synthetic data only. The supervisor has no operating system adapter or service. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md), a [guard library](credential-separation.md#implemented-checks) with trust and secrecy checks, a [selector library and workflow](selector.md) that turn a runner listing into routes, an [action](selector.md#require-every-check) that compares the results and a [supervisor library](host-supervisor.md) that owns one machine's slot. A [GitHub client](host-supervisor.md#talk-to-github) registers and removes runners for that library. The workflow, the action and the client are tested with synthetic data only. The supervisor has no operating system adapter or service. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 
@@ -10,7 +10,7 @@ The trusted workflow owns a versioned mapping from check ID to target OS, archit
 2. Restrict requests from public or internal repositories, forks, bots, unlisted events and unverified sources to hosted execution before resolving any management credentials. [ADR-005](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository) lists the accepted requests. Hosted-only mode skips inventory entirely. Unknown modes fail closed.
 3. In automatic mode, read a complete paginated snapshot under one deadline per batch. Filter by repository, purpose, target, eligibility, freshness, availability and acceptance state. Treat missing pages, conflicting identities, timeouts, access failures and rate limits as incomplete evidence. Do not combine a partial response with stale pages.
 4. Prefer a compatible alternative if capacity disappears before dispatch. Otherwise use the configured hosted fallback in automatic mode. A trusted local-only request must observe its bounded wait or fail visibly. It cannot override the trust policy.
-5. Expand independent checks without serial dependencies. Compare their final IDs with the expected set for the exact revision and attempt. Reject omissions, duplicate results, empty shards, unexpected skips and failures. Honor explicit cancellation. A selector failure cannot turn a required check into a success.
+5. Expand independent checks without serial dependencies. [Compare their final IDs](selector.md#require-every-check) with the expected set for the same run and commit. If only some jobs are rerun, a success from an earlier attempt of that run counts. Reject omissions, duplicate results, empty shards, unexpected skips and failures. Honor explicit cancellation. A selector failure cannot turn a required check into a success.
 
 Only allowlisted IDs and bounded reason codes cross the workflow output boundary. Keep provider payloads, private names and job logs out of user-facing errors.
 
@@ -63,7 +63,7 @@ The [supervisor library](host-supervisor.md) implements the slot, drain and reco
 | Registration error | Stay unavailable and retry within a bounded budget | One verified registration for the selected environment |
 | Unknown ownership, crash or lost contact | Suppress new admission and report the inconsistency | Reconciled state or explicit operator recovery |
 
-An unstarted job may already be queued. Recheck the same run, attempt, job and revision before notifying once. A timeout alone never authorizes a second copy. For a hosted rerun, verify the earlier attempt stopped, check side effects and confirm the intended revision. Respect cancellation, superseding revisions and test failures. Require an explicit rerun with the hosted profile.
+An unstarted job may already be queued. Recheck the same run, attempt, job and revision before notifying once. A timeout alone never authorizes a second copy. For a hosted rerun, verify the earlier attempt stopped, check side effects and confirm the intended revision. Respect cancellation, superseding revisions and test failures. Require an explicit rerun with the hosted profile. The [recovery guide](recovery.md) has the comparison and the manual steps.
 
 ## Platform responsibilities
 
