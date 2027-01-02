@@ -6,9 +6,10 @@
 //! record before the next one. [`record`] stores it in a file, and [`lock`] keeps
 //! a second supervisor out.
 //!
-//! No adapter for GitHub or an operating system is included. Nothing
-//! here ends a process. A worker or registration whose owner cannot be proved
-//! is left alone, and the slot stays closed.
+//! No adapter for GitHub or an operating system is included. The GitHub client is
+//! in a workspace of its own, `services/github`. Nothing here ends a process. A
+//! worker or registration whose owner cannot be proved is left alone, and the
+//! slot stays closed.
 
 pub mod lock;
 pub mod ports;

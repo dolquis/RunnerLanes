@@ -1,8 +1,8 @@
 # Own the slot of one machine
 
-This guide is for authors of the GitHub, operating system and service adapters around the [supervisor library](../crates/supervisor/src/lib.rs). The library is implemented and tested in a synthetic world. There is no adapter and no program, so nothing here can register a runner yet.
+This guide is for authors of the operating system and service adapters around the [supervisor library](../crates/supervisor/src/lib.rs). The library and a [GitHub client](#talk-to-github) are implemented and tested with synthetic data only. The client has never sent a request to the real service. There is no operating system adapter and no program, so nothing here registers a runner yet.
 
-Do not connect it to a real runner before the [job-started hook](#check-the-assigned-job) is installed and checked. Without the hook, a job from a bot or a fork would run if it matches the labels.
+Do not connect them to a real runner before the [job-started hook](#check-the-assigned-job) is installed and checked. Without the hook, a job from a bot or a fork would run if it matches the labels.
 
 ## Who owns the slot
 
@@ -38,13 +38,45 @@ A launcher exits if its input closes without a configuration. A crash before the
 
 After a restart or a resume, the supervisor first compares the runner ID and the name with GitHub's answer. It changes no label before both match. The record keeps only the current reason for a block. If a mismatch was found before the label was added, and the worker cannot be identified after a resume and a restart, the reason changes to `unknown_worker`. The label is still not touched.
 
+## Talk to GitHub
+
+The [GitHub client](../services/github/src/lib.rs) implements the supervisor's interface with the REST API. It has [its own workspace](decisions.md#adr-008-keep-the-github-client-in-its-own-workspace), because it needs external packages.
+
+| Operation | Permission of the credential |
+| --- | --- |
+| Read the repository | `Metadata`, read |
+| List the runners and look at one | `Administration`, read |
+| Register, add or remove the label, remove the runner | `Administration`, write |
+
+The caller supplies three things.
+
+- The API origin, with the same text as in the policy.
+- The owner and name of each repository ID. The documented requests need the name, but the policy has only the ID. Without an entry, nothing is sent.
+- The vault. The client reads the credential for each operation and drops it afterwards.
+
+A name can move to another repository. The client therefore reads the ID behind the name before a listing, before it removes a label and before it removes a runner. If the ID differs, it sends nothing else and reports that GitHub is unavailable. After a rename, the slot waits until the name is corrected. A rename between this check and the next request is not noticed.
+
+The client talks to the origin only. It ignores every proxy, including the one from variables such as `HTTPS_PROXY`, so a network that needs a proxy is not supported. It follows no redirect and repeats no request. Connecting may take 10 seconds, a request 30 seconds and a whole listing two minutes. A listing counts only if all pages arrived, agree on the total and name no runner twice. [One case stays open](#a-listing-can-miss-a-runner). On Linux, variables such as `SSL_CERT_FILE` can change which certificates are trusted, so only the management account may set the service's environment.
+
+If GitHub refuses or fails a request and names a wait, nothing is sent before it ends, up to one day. If it limits the requests without a time, the wait is one minute. Unless another [reason](#failures) applies, the status shows `github_unavailable` until GitHub answers again, even if the slot is ready or paused meanwhile.
+
+The work area is deleted without waiting for GitHub if no registration can exist, for example after GitHub refused to create one. If a runner was registered, or the answer to the registration was lost, a listing has to show first that it is gone. That listing waits for GitHub.
+
+The client returns no text from an error, because it could contain a name or a secret. A revoked credential, a changed name and a lost connection therefore all appear as `github_unavailable`. There is no finer reason yet.
+
+### A listing can miss a runner
+
+GitHub changes the listing while its pages are read. If one runner leaves and another appears in between, the totals agree but a runner can be missing from the pages. This needs more than 100 registrations in the repository.
+
+Two workers still never share the slot, because the supervisor lists the registration of a worker only after that worker and its children have ended. A missed registration can stay on GitHub after the slot is returned. The next listing for the free slot that shows it blocks the slot with `unknown_registration`.
+
 ## Stop or change the profile
 
 A pause is saved first. The supervisor then removes the acceptance label and waits for a running job without a limit. If the runner is idle, it removes the registration. GitHub can refuse this if a job arrived in between, and the supervisor waits for that job.
 
 A profile names a repository, a native or guest environment and two labels. A change takes the same path as a pause and applies after the slot is free. Only one profile is active. The machine does not alternate between profiles by itself.
 
-The library has no operation that ends a process. An adapter must not add one to drain a worker, because the official runner [cancels its job when it is told to stop](https://github.com/actions/runner/blob/main/src/Runner.Listener/JobDispatcher.cs).
+The library has no operation that ends a process. An operating system adapter must not add one to drain a worker, because the official runner [cancels its job when it is told to stop](https://github.com/actions/runner/blob/main/src/Runner.Listener/JobDispatcher.cs).
 
 ### When a repository loses its permission
 
@@ -58,9 +90,9 @@ Pause the slot and wait until it is empty before you delete a repository from th
 
 ## Failures
 
-Five attempts in a row without a job block the slot. Failed starts and refused or unanswered registrations count too. A new profile starts at zero. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before an attempt does not count. It is retried after at most five minutes, or later if GitHub asks for it. The record does not hold the wait that GitHub asked for, so a restart can try earlier.
+Five attempts in a row without a job block the slot. Failed starts and refused or unanswered registrations count too. A new profile starts at zero. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before an attempt does not count. It is retried after at most five minutes, or later if GitHub asks for it. A block, a resume or a change of the profile keeps that wait. The record does not hold it, so a restart can try earlier.
 
-An attempt also ends and counts if GitHub refuses the acceptance label, or if the label cannot be added within five minutes. If the label cannot be removed, the supervisor still looks at the runner. It removes an idle one with its label and waits for a busy one.
+An attempt also ends and counts if GitHub refuses the acceptance label, or if the label cannot be added within five minutes. If GitHub asks for a wait that ends later, the supervisor tries once more after it, and a failure then ends the attempt. If the label cannot be removed, the supervisor still looks at the runner. It removes an idle one with its label and waits for a busy one.
 
 | Reason | Slot blocked | Meaning |
 | --- | --- | --- |
@@ -74,7 +106,7 @@ An attempt also ends and counts if GitHub refuses the acceptance label, or if th
 | `answers_disagree` | No | GitHub does not find the registration by its ID, but still lists it |
 | `label_failed` | No | The acceptance label could not be added, or could not be removed yet |
 | `cleanup_failed` | No | The work area could not be deleted |
-| `github_unavailable` | No | GitHub did not answer |
+| `github_unavailable` | No | GitHub did not answer, refused the credential or limited the requests, or the repository's name belongs to another ID |
 
 In the cases that do not block, the supervisor keeps checking and continues when the condition ends. The slot keeps its state until then. After a block, an operator investigates and resumes. Every check runs again.
 
@@ -100,11 +132,15 @@ Each platform adapter must meet these conditions. Otherwise an earlier job could
 
 ## What needs a real machine
 
+- Whether the client works with the real API. This covers the system's certificates, a fine-grained credential for every operation and the default runner group of a repository.
+- Which status GitHub uses for a name that exists, a credential that lost its access and a removal while a job runs. A credential that lost only `Administration` matters most. If GitHub answers 404 instead of 403, the client takes the label for removed. The slot then stays occupied, because the listing fails. The documentation lists the numbers without their meaning. The tests check that no answer leads to a second runner, and that the slot stays occupied after a refused removal. If GitHub refuses a registration although the name exists, the next listing blocks the slot.
+- Which labels GitHub adds to a just-in-time runner by itself.
 - Whether the hook can learn the account type of the author, the actor and whoever started a rerun. An unknown type is refused, so a missing one would fail legitimate jobs.
 - Whether a just-in-time runner accepts label changes after registration.
 - Whether and how soon an idle runner exits after its registration is removed.
-- How GitHub answers a removal while a job runs, and how soon it removes a runner that finished.
+- How soon GitHub removes a runner that finished.
 - Whether an updated runner keeps the process relationship that the adapter watches.
+- In which order GitHub lists the runners, and how the pages change while they are read.
 - How long GitHub's listing lags behind a registration and a removal. If a lost answer created a runner that the listing does not show yet, the slot is returned too early. That runner never started, and the next listing that shows it blocks the slot.
 - Whether saving fails on Windows while another program, such as a virus scanner, has the record open.
 - Restarts, sleep, logoff and power failure with the real process and file adapters.

@@ -12,7 +12,7 @@ use runnerlanes_supervisor::lock::SupervisorLock;
 use runnerlanes_supervisor::ports::*;
 use runnerlanes_supervisor::record::{decode, encode};
 use runnerlanes_supervisor::service::{Command, Ports, Service, Turn};
-use runnerlanes_supervisor::state::{Profile, Record, State, Work, WorkerId};
+use runnerlanes_supervisor::state::{Profile, Record, State, Status, Work, WorkerId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
@@ -421,8 +421,9 @@ impl Registrar for World {
         assert_eq!(listed.repository(), work.profile.repository());
         self.call("register", |w| {
             assert_eq!(w.visibility, Some("private"), "registered in public");
+            let retry_after = w.retry_after;
             if w.offline {
-                return Err(RegisterError::Uncertain);
+                return Err(RegisterError::Uncertain { retry_after });
             }
             if let Some(error) = w.register.pop_front() {
                 return Err(error);
@@ -446,7 +447,7 @@ impl Registrar for World {
                 },
             );
             if std::mem::take(&mut w.lose_answer) {
-                return Err(RegisterError::Uncertain);
+                return Err(RegisterError::Uncertain { retry_after });
             }
             Ok((if w.zero_id { 0 } else { id }, jit()))
         })
@@ -742,8 +743,12 @@ impl Rig {
         turn
     }
 
+    pub fn status(&self) -> Status {
+        self.service.as_ref().unwrap().status()
+    }
+
     pub fn state(&self) -> State {
-        self.service.as_ref().unwrap().status().state
+        self.status().state
     }
 
     /// Take turns until the condition holds.

@@ -1260,6 +1260,169 @@ fn a_long_wait_for_the_label_does_not_hold_an_idle_runner() {
     assert_eq!(rig.world.with(|w| w.served), 1);
 }
 
+/// Turns until `end` in which GitHub is not called and the status says why.
+fn no_call_before(rig: &mut Rig, end: u64, reason: Reason) {
+    let calls = github_calls(rig);
+    while now(rig) < end {
+        assert_eq!(github_calls(rig), calls, "at {}", now(rig));
+        assert_eq!(rig.status().reason, Some(reason), "at {}", now(rig));
+        rig.turn();
+    }
+}
+
+#[test]
+fn a_change_of_the_state_keeps_the_wait_that_github_asked_for() {
+    let unavailable = Reason::GitHubUnavailable;
+    let refused = |test: &str, call: &'static str| {
+        let mut rig = resumed(test);
+        if call == "close" {
+            rig.until_state(State::Accepting);
+            rig.command(Command::Pause);
+        }
+        rig.world.with(|w| {
+            w.failing = call;
+            w.retry_after = Some(secs(900));
+        });
+        rig.until("refused", |rig| rig.world.count(call) == 1);
+        let end = now(&rig) + 900;
+        (rig, end)
+    };
+
+    // The worker cannot be identified, and the slot blocks.
+    let (mut rig, end) = refused("wait-block", "close");
+    rig.world.with(|w| w.liveness = Some(Liveness::Unknown));
+    rig.until_state(State::Blocked);
+    assert!(now(&rig) < end);
+    no_call_before(&mut rig, end, Reason::UnknownWorker);
+    rig.until("tried again", |rig| rig.world.count("close") == 2);
+
+    // An operator continues.
+    let (mut rig, end) = refused("wait-resume", "close");
+    rig.world.with(|w| w.liveness = Some(Liveness::Unknown));
+    rig.until_state(State::Blocked);
+    rig.world.with(|w| (w.liveness, w.failing) = (None, ""));
+    rig.command(Command::Resume);
+    assert!(now(&rig) < end);
+    no_call_before(&mut rig, end, unavailable);
+    rig.until("answered", |rig| rig.status().reason.is_none());
+    assert_eq!(rig.state(), State::Draining);
+    rig.until_state(State::Accepting);
+
+    // The answer to the registration is lost.
+    let mut rig = resumed("wait-register");
+    rig.world.with(|w| {
+        w.lose_answer = true;
+        w.retry_after = Some(secs(900));
+    });
+    rig.until("lost", |rig| rig.world.count("register") == 1);
+    let end = now(&rig) + 900;
+    no_call_before(&mut rig, end, unavailable);
+    rig.world.with(|w| w.runners.clear());
+    rig.until("answered", |rig| rig.status().reason.is_none());
+    rig.until_state(State::Accepting);
+
+    // The worker ends after the supervisor gave up on the label.
+    let (mut rig, end) = refused("wait-open", "open");
+    no_call_before(&mut rig, end, unavailable);
+    rig.until("given up", |rig| rig.world.count("open") == 2);
+    let end = now(&rig) + 900;
+    assert_eq!(rig.state(), State::Draining);
+    rig.world.reboot();
+    no_call_before(&mut rig, end, unavailable);
+    assert_eq!(rig.state(), State::Retiring);
+    rig.world.with(|w| w.failing = "");
+    rig.until_state(State::Accepting);
+}
+
+#[test]
+fn a_wait_for_github_does_not_delay_work_on_this_machine() {
+    // GitHub created nothing. The work area goes away at once.
+    let mut rig = resumed("local-refused");
+    let retry_after = Some(secs(900));
+    rig.world.with(|w| {
+        w.register
+            .push_back(RegisterError::NotCreated { retry_after })
+    });
+    rig.until("refused", |rig| rig.world.count("register") == 1);
+    let start = now(&rig);
+    rig.until("cleaned", |rig| rig.world.is_empty(0));
+    assert!(now(&rig) < start + 30);
+    assert_eq!(rig.state(), State::Waiting);
+    no_call_before(&mut rig, start + 900, Reason::GitHubUnavailable);
+    rig.until("answered", |rig| rig.status().reason.is_none());
+    rig.until_state(State::Accepting);
+
+    // The same wait, and the slot is paused and resumed meanwhile.
+    let mut rig = resumed("local-paused");
+    rig.until("started", |rig| rig.world.count("start") == 1);
+    rig.world
+        .with(|w| (w.offline, w.retry_after) = (true, retry_after));
+    let asked = rig.world.count("repository");
+    rig.until("asked again", |rig| rig.world.count("repository") > asked);
+    let start = now(&rig);
+    rig.command(Command::Pause);
+    rig.until_state(State::Paused);
+    assert!(rig.world.is_empty(0));
+    assert!(now(&rig) < start + 30);
+    rig.world.with(|w| w.offline = false);
+    rig.command(Command::Resume);
+    // Nothing else shows why the slot is ready and does nothing.
+    assert_eq!(rig.state(), State::Ready);
+    no_call_before(&mut rig, start + 900, Reason::GitHubUnavailable);
+    rig.until("answered", |rig| rig.status().reason.is_none());
+    assert_eq!(rig.state(), State::Ready);
+    rig.until_state(State::Accepting);
+
+    // GitHub answers after the wait. What follows is no fault of the connection.
+    let mut rig = resumed("local-answered");
+    rig.until("started", |rig| rig.world.count("start") == 1);
+    rig.world
+        .with(|w| (w.offline, w.retry_after) = (true, retry_after));
+    let asked = rig.world.count("repository");
+    rig.until("asked again", |rig| rig.world.count("repository") > asked);
+    rig.world.with(|w| {
+        w.offline = false;
+        w.register.push_back(RegisterError::NameTaken);
+    });
+    rig.until_state(State::Waiting);
+    assert_eq!(rig.status().reason, None);
+
+    // A failed cleanup still waits between its tries.
+    let mut rig = resumed("local-cleanup");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.clean_fails = true);
+    rig.command(Command::Pause);
+    rig.until("failed", |rig| rig.world.count("clean") == 1);
+    let start = now(&rig);
+    rig.until("tried again", |rig| rig.world.count("clean") == 2);
+    assert_eq!(now(&rig), start + 300);
+}
+
+#[test]
+fn a_wait_without_an_end_is_only_a_wait() {
+    for call in ["list", "repository", "open", "close", "remove", "inspect"] {
+        let mut rig = resumed("endless");
+        if call == "close" || call == "remove" {
+            rig.until_state(State::Accepting);
+            rig.command(Command::Pause);
+        }
+        rig.world.with(|w| {
+            w.now += secs(10);
+            w.failing = call;
+            w.retry_after = Some(Duration::MAX);
+        });
+        rig.until("refused", |rig| rig.world.count(call) > 0);
+        let calls = github_calls(&rig);
+        for _ in 0..20 {
+            let turn = rig.service().turn().unwrap();
+            if let Turn::Wait(time) = turn {
+                rig.world.with(|w| w.now += time.min(secs(5)));
+            }
+        }
+        assert_eq!(github_calls(&rig), calls, "{call}");
+    }
+}
+
 #[test]
 fn a_failing_removal_and_a_failing_label_take_turns() {
     type Change = fn(&mut Facts);
