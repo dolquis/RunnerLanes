@@ -141,7 +141,7 @@ fn the_guide_and_ci_use_the_same_expressions() {
     );
     let ci = read(".github/workflows/ci.yml");
     for (name, selection, mode) in [
-        ("caller-with-routes", "selector-auto", "auto"),
+        ("linux", "selector-auto", "auto"),
         ("caller-without-result", "selector-no-result", "auto"),
         ("caller-local-only", "selector-no-result", "local-only"),
         ("caller-after-failure", "selector-unknown-mode", "auto"),
@@ -161,6 +161,30 @@ fn the_guide_and_ci_use_the_same_expressions() {
         assert_eq!(line(&caller, "if: "), here(condition), "{name}");
         assert_eq!(line(&caller, "runs-on: "), here(runs_on), "{name}");
     }
+
+    let here = |text: &str| {
+        text.replace("needs.select.", "needs.selector-auto.")
+            .replace(
+                "vars.RUNNERLANES_MODE",
+                "needs.selector-inputs.outputs.auto",
+            )
+            .replace(
+                "vars.RUNNERLANES_CONFIG",
+                "needs.selector-inputs.outputs.config",
+            )
+    };
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "tests"));
+    for start in ["if: ", "check: ", "runs-on: ", "tests-1: ", "tests-2: "] {
+        assert_eq!(line(&caller, start), here(line(&guide, start)));
+    }
+    let steps = |text: &str| text.split_once("    steps:\n").unwrap().1.trim().to_owned();
+    assert_eq!(steps(&caller), steps(&guide));
+    let [guide, caller] = [&example, &ci].map(|text| job(text, "required"));
+    for start in ["if: ", "mode: ", "checks: "] {
+        assert_eq!(line(&caller, start), here(line(&guide, start)));
+    }
+    assert!(!job(&ci, "lint").contains("needs"));
+    assert_eq!(line(&job(&ci, "package"), "needs: "), "needs: linux");
 }
 
 /// The words between brackets or after a colon.

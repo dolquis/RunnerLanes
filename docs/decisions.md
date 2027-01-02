@@ -67,3 +67,13 @@ Put the client in [a workspace for product code](../services/github/Cargo.toml) 
 Identify a repository by its ID and take its name from the caller. GitHub also answers requests with the ID in the path, but does not document them. The price is one more request before a listing and a removal, and a rename that stops the slot until someone corrects the name.
 
 The system's TLS library differs between platforms and follows the system's settings. On Linux, a build needs the OpenSSL headers. Real certificates are not covered by the synthetic tests.
+
+## ADR-009. Compare the results inside the caller's required job
+
+The selector cannot see whether the calling workflow has a job for each check. A script copied into each repository would drift. A second reusable workflow would change the name of the required check, because GitHub adds the name of the calling job.
+
+Offer an action that runs as a step of the caller's own required job. [ADR-007](#adr-007-build-the-selector-from-source-in-a-reusable-workflow) rejected an action for the selector because of its credential. This one has none and needs no build. Take the expected checks from the configuration and not from the routes, which are missing if the selection stopped. Count a part of a split only if the part itself reported its check.
+
+Give no tool the right to cancel or rerun a workflow. A person does both, after the [recovery guide](recovery.md) has ruled out a started job, a cancellation and a newer commit.
+
+A check that does not start can therefore wait until somebody looks. A wrong entry in the list of unneeded checks hides a missing one. Callers have to update the pinned commit to get a corrected rule.

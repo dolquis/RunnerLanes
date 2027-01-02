@@ -4,7 +4,7 @@ The current prototype consists of offline libraries for placement, for trust and
 
 A separate [GitHub client](docs/host-supervisor.md#talk-to-github) can register and remove runners for the slot library with a credential that its caller supplies. It is tested with synthetic data only. No program uses it, and there is no operating system adapter. Do not connect it to a real runner before the [job check](docs/host-supervisor.md#check-the-assigned-job) is installed.
 
-The prototype also has a [reusable workflow](docs/selector.md#how-the-token-is-protected) for private repositories. It is tested with synthetic data only. It uses two tokens. The job's own token looks up the run and the repository. The caller supplies a second, read-only token for the runner list, and the workflow uses it only after it has admitted the request.
+The prototype also has a [reusable workflow](docs/selector.md#how-the-token-is-protected) for private repositories. It is tested with synthetic data only. It uses two tokens. The job's own token looks up the run and the repository. The caller supplies a second, read-only token for the runner list, and the workflow uses it only after it has admitted the request. The [action](docs/selector.md#require-every-check) that compares the results has no token. No part of the prototype can cancel or rerun a workflow.
 
 The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
 

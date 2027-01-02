@@ -195,7 +195,7 @@ jobs:
         run: time cargo build --release --locked --offline --package runnerlanes-selector --bin runnerlanes-select
         shell: bash
       - name: Run curl and jq against a server on this machine
-        run: cargo test --locked --offline --package runnerlanes-selector --bin runnerlanes-select -- --include-ignored
+        run: cargo test --locked --offline --package runnerlanes-selector --bin runnerlanes-select --test require -- --include-ignored
 
   # Call the reusable workflow as another repository would. This repository is
   # public, so the event alone refuses it. No job here has a secret.
@@ -218,7 +218,7 @@ jobs:
             repositories: [{id: ., trust_domain: "synthetic"}],
             candidates: [],
             fallbacks: [{id: "hosted-linux", target: "linux-x64"}],
-            checks: [{id: "linux", target: "linux-x64", candidates: [], fallback: "hosted-linux"}],
+            checks: ["linux", "tests-1", "tests-2"] | map({id: ., target: "linux-x64", candidates: [], fallback: "hosted-linux"}),
             runs_on: {"hosted-linux": "ubuntu-24.04"}
           } | "config=\(tojson)"' --raw-output >> "$GITHUB_OUTPUT"
 
@@ -275,7 +275,8 @@ jobs:
         run: exit 1
 
   # These jobs use the expressions from docs/selector.md. A test compares them.
-  caller-with-routes:
+  # The ID of this job is the ID of its check.
+  linux:
     name: Caller with routes
     needs: [selector-inputs, selector-auto]
     if: ${{ !cancelled() && needs.selector-auto.outputs.failure == '' && (needs.selector-auto.outputs.routes != '' || needs.selector-inputs.outputs.auto == 'auto') }}
@@ -284,6 +285,70 @@ jobs:
     permissions: {}
     steps:
       - run: "true"
+
+  # The other jobs of the example. A failure here means that the action did not
+  # recognize a run in which every check succeeded.
+  lint:
+    name: Example of a hosted check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: "true"
+
+  tests:
+    name: Example of a split (${{ matrix.check }})
+    needs: [selector-inputs, selector-auto]
+    if: ${{ !cancelled() && needs.selector-auto.outputs.failure == '' && (needs.selector-auto.outputs.routes != '' || needs.selector-inputs.outputs.auto == 'auto') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests-1, tests-2]
+    runs-on: ${{ fromJSON(needs.selector-inputs.outputs.config).runs_on[fromJSON(needs.selector-auto.outputs.routes || '{"tests-1":{"id":"hosted-linux"},"tests-2":{"id":"hosted-linux"}}')[matrix.check].id] }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      tests-1: ${{ steps.done.outputs.tests-1 }}
+      tests-2: ${{ steps.done.outputs.tests-2 }}
+    steps:
+      - shell: bash
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: echo "part $((INDEX + 1)) of $TOTAL"
+      - id: done
+        shell: bash
+        env:
+          CHECK: ${{ matrix.check }}
+          TOTAL: ${{ strategy.job-total }}
+        run: echo "$CHECK=$TOTAL" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Example of a dependent check
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: "true"
+
+  required:
+    name: Example of the required check
+    needs: [selector-inputs, selector-auto, lint, linux, tests, package]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/require
+        with:
+          needs: ${{ toJSON(needs) }}
+          mode: ${{ needs.selector-inputs.outputs.auto }}
+          checks: ${{ join(fromJSON(needs.selector-inputs.outputs.config).checks.*.id, ' ') }}
+          hosted: selector-inputs lint package
+          select: selector-auto
 
   caller-without-result:
     name: Caller without a result
@@ -322,7 +387,7 @@ jobs:
       - selector-auto
       - selector-unknown-mode
       - selector-no-result
-      - caller-with-routes
+      - linux
       - caller-without-result
       - caller-local-only
       - caller-after-failure
@@ -337,7 +402,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key) \(.value.result) \(.value.outputs | tojson)"' <<<"$NEEDS"
-          routes() { jq -cn --arg reason "$1" '{linux: {kind: "hosted", id: "hosted-linux", reason: $reason}}'; }
+          routes() { jq -cn --arg reason "$1" '{kind: "hosted", id: "hosted-linux", reason: $reason} | {linux: ., "tests-1": ., "tests-2": .}'; }
           # An output without a value can be absent or empty.
           jq -e --arg hosted "$(routes hosted_only)" --arg refused "$(routes not_private)" '
             map_values(.outputs |= with_entries(select(.value != "")))
@@ -345,7 +410,7 @@ jobs:
             and (.["selector-auto"] == {result: "success", outputs: {routes: $refused}})
             and (.["selector-unknown-mode"] == {result: "success", outputs: {failure: "unknown_mode"}})
             and (.["selector-no-result"] == {result: "success", outputs: {}})
-            and .["caller-with-routes"].result == "success"
+            and .linux.result == "success"
             and .["caller-without-result"].result == "success"
             and .["caller-local-only"].result == "skipped"
             and .["caller-after-failure"].result == "skipped"

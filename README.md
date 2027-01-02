@@ -4,7 +4,7 @@
 
 **Run independent checks from one pull request across your spare computers.** RunnerLanes is an early experiment in planning GitHub Actions jobs across Windows, macOS and Linux guests, with GitHub-hosted capacity for the jobs that do not fit.
 
-**Available today** — dependency-free Rust libraries for placement, for offline trust and secrecy checks, for [choosing routes from a runner listing](docs/selector.md) and for [owning a machine's single slot](docs/host-supervisor.md), an offline example with invented hosts, and a [reusable workflow](docs/selector.md#set-up-a-repository) that chooses a route for each check. The libraries and the example need no credentials and do not contact GitHub. The workflow reads the runner list with a token that the calling repository supplies. It is tested with synthetic data only. A separate [GitHub client](docs/host-supervisor.md#talk-to-github) for the slot library can register and remove runners. It is tested with synthetic data only, and no program uses it. The slot library has no operating system adapter or service yet. No program here registers runners, dispatches jobs or changes workflows.
+**Available today** — dependency-free Rust libraries for placement, for offline trust and secrecy checks, for [choosing routes from a runner listing](docs/selector.md) and for [owning a machine's single slot](docs/host-supervisor.md), an offline example with invented hosts, and a [reusable workflow](docs/selector.md#set-up-a-repository) that chooses a route for each check. The libraries and the example need no credentials and do not contact GitHub. The workflow reads the runner list with a token that the calling repository supplies. An [action](docs/selector.md#require-every-check) for the calling workflow fails if a required check did not run. Both are tested with synthetic data only. If a check does not start, [a person reruns it on hosted runners](docs/recovery.md). A separate [GitHub client](docs/host-supervisor.md#talk-to-github) for the slot library can register and remove runners. It is tested with synthetic data only, and no program uses it. The slot library has no operating system adapter or service yet. No program here registers runners, dispatches jobs or changes workflows.
 
 ## Try one pull request
 
@@ -32,7 +32,7 @@ Try removing the mini from `MACHINES` in [the example](crates/planner/examples/o
 2. Manage one shared capacity budget per machine across native runners, WSL2 and Linux VMs. Start with Windows x64 and Apple silicon.
 3. Provide the same status, pause and drain controls in a CLI, Windows tray and macOS menu bar. Measure time to the last required check.
 
-The reusable workflow is a first part of step 1. The rest is planned. GitHub Actions schedules jobs. A workflow author must expose independent jobs or test shards to get parallel execution. A running job cannot be moved by this planner.
+The reusable workflow and the action are the first parts of step 1. The rest is planned. GitHub Actions schedules jobs. A workflow author must expose independent jobs or test shards to get parallel execution. A running job cannot be moved by this planner.
 
 ## Safety and license
 
