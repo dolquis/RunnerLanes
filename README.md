@@ -15,14 +15,14 @@ cargo run --locked --offline --example one_pr
 cargo test --locked --offline --workspace --all-targets
 ```
 
-| Requested target | Planned route | Reason |
+| Check | Planned route | Reason |
 | --- | --- | --- |
-| macOS arm64 | mini | Leaves the one VM-capable Mac free |
-| Linux arm64 | laptop | Only this machine advertises the matching guest |
-| Windows x64 | tower | Uses the tower's one physical slot |
-| Linux x64 | Hosted | WSL2 would need the same slot as Windows |
+| macOS arm64 | `mini-macos` | `Assigned`. Leaves the one VM-capable Mac free |
+| Linux arm64 | `laptop-linux-vm` | `Assigned`. Only this machine offers the matching guest |
+| Windows x64 | `tower-windows` | `Assigned`. Uses the tower's one physical slot |
+| Linux x64 | `hosted-linux` | `SlotTaken`. WSL2 would need the same slot as Windows |
 
-Try removing the mini from [the example](crates/planner/examples/one_pr.rs). The library considers jobs in input order and can move earlier placements to fit more jobs. It maximizes the number placed locally for this batch. It has no duration estimates or live reservations.
+Try removing the mini from `MACHINES` in [the example](crates/planner/examples/one_pr.rs). A versioned policy names each check, its allowed candidates, its hosted fallback and its priority. The library rejects an invalid policy before placement. It always places as many checks locally as the machines allow, moving earlier placements if needed. When slots run short, higher priorities go first and ties follow input order. Every check gets a route and [a reason](docs/architecture.md#checks-with-a-policy). There are no duration estimates or live reservations.
 
 [Synthetic tests](tools/dependencies/tests/simulation.rs) model API failures and competing requests for one slot. See [parallel development](docs/parallel-development.md) to rehearse concurrent builds.
 
