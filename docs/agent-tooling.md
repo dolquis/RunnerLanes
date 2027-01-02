@@ -36,15 +36,13 @@ git rev-parse --show-toplevel
 python3 -B scripts/worktree_setup.py setup
 ```
 
-[初期化スクリプト](../scripts/worktree_setup.py) は Cargo の出力先を確認し、Serena の設定がなければ作成する。
+[初期化スクリプト](../scripts/worktree_setup.py) は Cargo の出力先を確認する。
 CodeGraph がある場合は、その worktree に限って初回の索引作成または差分同期を行う。
-通常の初期化では言語サーバーを起動しない。
 Git、Python 3.11 以上、Rust が必要で、追加の開発ツールは各自の環境で用意する。
 
 | 操作 | 使い方 |
 | --- | --- |
 | エージェントを起動する | シェルから `python3 -B scripts/worktree_setup.py codex` または末尾を `claude` にして起動する。クライアントと MCP 接続はあらかじめ用意する。 |
-| Serena の索引を作り直す | ほかの書き込みがない状態で末尾を `index` にする。初回は言語サーバーの取得が必要な場合がある。 |
 | 配分ライブラリを検証する | 末尾を `check` にすると [標準の検証](../CONTRIBUTING.md) を順番に実行する。 |
 
 Codex の **Clippy**、**Test**、**Run example** も、それぞれ初期化スクリプトの `clippy`、`test`、`example` を経由する。
@@ -54,9 +52,6 @@ Codex の **Clippy**、**Test**、**Run example** も、それぞれ初期化ス
 作業ツリーを移動するときは別のクライアントを開く。
 自動初期化と同じツリーで手動の初期化を同時に行わない。
 
-- **Serena** は最初に有効なプロジェクトの絶対パスと言語を確認する。
-  スクリプト経由で起動したリンク先の worktree では `SERENA_HOME` もそのツリー内に置く。
-  共有中のサーバーの切り替えを避け、対象が一致しない場合はファイルを直接確認する。
 - **CodeGraph** は MCP の `projectPath` に作業ツリーの絶対パスを渡す。
   切り替えや大きな編集の後は `codegraph sync .` と `codegraph status . --strict --json` で確認する。
   ほかのプロセスが同期中でロックを取得できない場合、初期化スクリプトは短時間待って一度だけ再試行する。
