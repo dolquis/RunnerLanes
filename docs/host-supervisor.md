@@ -12,7 +12,7 @@ The record is saved before each action. The slot stays occupied until all of the
 
 - The launcher, the runner and every process they started have ended.
 - GitHub's complete listing no longer has the registration. A "not found" answer is not enough, because a credential that lost its access gets the same answer.
-- The work area is deleted.
+- The work area is deleted. If the start was not confirmed, the area stays, because it could belong to an earlier worker. Its number is not used again.
 
 ### What this closes for the selector
 
@@ -45,14 +45,14 @@ The library has no operation that ends a process. An adapter must not add one to
 
 ## Failures
 
-Five registrations in a row without a job block the slot. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before a registration does not count. It is retried after at most five minutes, or later if GitHub asks for it.
+Five attempts in a row without a job block the slot. Failed starts and refused or unanswered registrations count too. A new profile starts at zero. The waits between them are 5, 10, 20 and 40 seconds. A lost connection before an attempt does not count. It is retried after at most five minutes, or later if GitHub asks for it.
 
 | Reason | Slot blocked | Meaning |
 | --- | --- | --- |
 | `unknown_registration`, `registration_mismatch`, `unknown_worker` | Yes | Ownership is not proved. No process, registration or work area is removed. The acceptance label of the recorded runner ID is removed, except after a mismatch |
 | `work_area_exists` | Yes | A new number already has a work area, so the record may be outdated |
 | `repository_refused` | Yes | The repository is not listed or not private |
-| `too_many_failures` | Yes | Five registrations without a job |
+| `too_many_failures` | Yes | Five attempts without a job |
 | `worker_lingers` | No | The worker still runs five minutes after it should have ended |
 | `registration_busy` | No | The worker is gone, but GitHub still reports its job |
 | `unconfirmed_registration` | No | A registration whose answer was lost still exists |
@@ -60,6 +60,8 @@ Five registrations in a row without a job block the slot. The waits between them
 | `github_unavailable` | No | GitHub did not answer |
 
 In the cases that do not block, the supervisor keeps checking and continues when the condition ends. The slot keeps its state until then. After a block, an operator investigates and resumes. Every check runs again.
+
+If a command cannot be saved, it returns an error but still applies. The supervisor does nothing else until the save succeeds.
 
 ## The record
 

@@ -82,7 +82,8 @@ pub trait Registrar {
 pub enum StartError {
     /// The work area exists, so the number was used before. Nothing started.
     AreaExists,
-    /// The launcher did not start, or it is ending without a configuration.
+    /// The launcher did not start, or it is ending without a configuration. A
+    /// work area that this call created was deleted again.
     Failed,
 }
 
@@ -118,8 +119,8 @@ pub trait WorkerHost {
     /// the work number. Report [`Liveness::Unknown`] if that is impossible.
     fn probe(&mut self, number: u64, worker: Option<&WorkerId>) -> Liveness;
 
-    /// Delete the work area. Succeed if it does not exist. Called only after
-    /// the worker is gone.
+    /// Delete the work area. Succeed if it does not exist. Called only for a
+    /// number that [`start`](Self::start) accepted, after the worker is gone.
     fn clean(&mut self, number: u64) -> Result<(), CleanFailed>;
 }
 

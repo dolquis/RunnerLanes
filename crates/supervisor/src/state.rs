@@ -144,9 +144,12 @@ fn is_name(text: &str) -> bool {
 pub struct WorkerId(String);
 
 impl WorkerId {
-    /// Accept 1 to 200 visible ASCII characters without spaces.
+    /// Accept 1 to 200 visible ASCII characters without spaces, except a single
+    /// hyphen, which stands for a missing ID in the record.
     pub fn new(text: &str) -> Option<Self> {
-        let valid = (1..=200).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic());
+        let valid = (1..=200).contains(&text.len())
+            && text.bytes().all(|b| b.is_ascii_graphic())
+            && text != "-";
         valid.then(|| Self(text.to_owned()))
     }
 
@@ -334,6 +337,9 @@ pub enum Action {
     Close,
     Remove,
     Clean,
+    /// Return the slot without a cleanup, because the start was not confirmed.
+    /// The work area may belong to an earlier worker. No adapter is called.
+    Release,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +367,7 @@ pub enum Event {
     Closed(Result<(), Unavailable>),
     Removed(Result<Removal, Unavailable>),
     Cleaned(Result<(), CleanFailed>),
+    Released,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +414,8 @@ struct Live {
     ready_at: Duration,
     /// Consecutive calls without an answer.
     missed: u32,
+    /// The call that was not answered last.
+    missing: Option<Action>,
     /// GitHub answered since the start of this process.
     confirmed: bool,
     surveyed: bool,
@@ -510,6 +519,8 @@ impl Machine {
         if self.record.phase == Phase::Idle {
             if let Some(profile) = self.record.next_profile.take() {
                 self.record.profile = profile;
+                // The failures belong to the previous profile.
+                self.record.failures = 0;
                 self.live.surveyed = false;
             }
         }
@@ -563,6 +574,7 @@ impl Machine {
             Stage::HandedOver if live.undelivered => return Step::Act(Action::HandOver),
             Stage::Retiring if !live.gone => return at(live.probe_at, now, Action::Probe),
             Stage::Retiring => match work.claim {
+                Claim::None if work.worker.is_none() => Action::Release,
                 Claim::None => Action::Clean,
                 Claim::Unconfirmed => Action::List,
                 Claim::Runner(_) if live.absent_since.is_some() => Action::List,
@@ -583,16 +595,16 @@ impl Machine {
     /// Record the result of the action that [`Machine::next`] named.
     pub fn apply(&mut self, event: Event, now: Duration) {
         match event {
-            Event::Listed(Err(error))
-            | Event::Inspected(Err(error))
-            | Event::Opened(Err(error))
-            | Event::Closed(Err(error))
-            | Event::Removed(Err(error)) => {
+            Event::Listed(Err(error)) => self.miss(Action::List, error, now),
+            Event::Inspected(Err(error)) => self.miss(Action::Inspect, error, now),
+            Event::Opened(Err(error)) => self.miss(Action::Open, error, now),
+            Event::Closed(Err(error)) => self.miss(Action::Close, error, now),
+            Event::Removed(Err(error)) => {
                 self.live.removable = false;
-                self.miss(error.retry_after, now);
+                self.miss(Action::Remove, error, now);
             }
             Event::Listed(Ok(runners)) => {
-                self.answered(now);
+                self.answered(Action::List, now);
                 self.listed(&runners, now);
             }
             Event::Checked(result) => self.checked(result, now),
@@ -607,20 +619,20 @@ impl Machine {
             }
             Event::Probed(liveness) => self.probed(liveness, now),
             Event::Inspected(Ok(runner)) => {
-                self.answered(now);
+                self.answered(Action::Inspect, now);
                 self.inspected(runner, now);
             }
             Event::Opened(Ok(())) => {
-                self.answered(now);
+                self.answered(Action::Open, now);
                 self.enter(Stage::Accepting, now);
             }
             Event::Closed(Ok(())) => {
-                self.answered(now);
+                self.answered(Action::Close, now);
                 self.live.closed = true;
                 self.live.call_at = now;
             }
             Event::Removed(Ok(removal)) => {
-                self.answered(now);
+                self.answered(Action::Remove, now);
                 self.live.removable = false;
                 // An accepted removal is not a proof. Look again either way.
                 if removal == Removal::Refused {
@@ -629,7 +641,7 @@ impl Machine {
                     }
                 }
             }
-            Event::Cleaned(Ok(())) => self.release(now),
+            Event::Cleaned(Ok(())) | Event::Released => self.release(now),
             Event::Cleaned(Err(CleanFailed)) => {
                 self.live.notice = Some(Reason::CleanupFailed);
                 self.live.call_at = now + limits::LONGEST_RETRY;
@@ -679,7 +691,7 @@ impl Machine {
         // List again before the next attempt, whatever the answer is.
         self.live.surveyed = false;
         match result {
-            Err(error) => self.miss(error.retry_after, now),
+            Err(error) => self.miss(Action::Check, error, now),
             Ok(false) => self.block(Reason::RepositoryRefused, now),
             Ok(true) => {
                 let number = self.record.next_number;
@@ -727,13 +739,14 @@ impl Machine {
             return;
         };
         match result {
-            Ok(id) => {
+            // GitHub never assigns zero. Treat it as an unusable answer.
+            Ok(id) if id > 0 => {
                 work.claim = Claim::Runner(id);
                 self.enter(Stage::HandedOver, now);
                 self.live.undelivered = true;
                 return;
             }
-            Err(RegisterError::Uncertain) => {}
+            Ok(_) | Err(RegisterError::Uncertain) => {}
             Err(RegisterError::NameTaken) => work.claim = Claim::None,
             Err(RegisterError::NotCreated { retry_after }) => {
                 work.claim = Claim::None;
@@ -782,6 +795,7 @@ impl Machine {
         };
         let Some(runner) = runner else {
             self.live.busy = false;
+            self.live.missed = 0;
             self.live.absent_since.get_or_insert(now);
             if work.stage == Stage::Retiring {
                 self.live.call_at = now;
@@ -797,6 +811,7 @@ impl Machine {
         }
         self.live.busy = runner.busy;
         if runner.busy {
+            self.live.missed = 0;
             work.outcome = Outcome::Served;
         }
         match work.stage {
@@ -860,6 +875,7 @@ impl Machine {
             }),
             ready_at: self.live.ready_at,
             missed: self.live.missed,
+            missing: self.live.missing,
             confirmed: self.live.confirmed,
             busy: self.live.busy,
             closed: self.live.closed,
@@ -881,15 +897,24 @@ impl Machine {
         };
     }
 
-    fn answered(&mut self, now: Duration) {
-        self.live.missed = 0;
+    fn answered(&mut self, action: Action, now: Duration) {
+        // Each of these calls only leads to the one that fails, so its success
+        // must not shorten the wait.
+        let leads = matches!(
+            (action, self.live.missing),
+            (Action::List, Some(Action::Check)) | (Action::Inspect, Some(Action::Remove))
+        );
+        if !leads {
+            self.live.missed = 0;
+        }
         self.live.confirmed = true;
         self.live.call_at = now + limits::POLL;
     }
 
-    fn miss(&mut self, retry_after: Option<Duration>, now: Duration) {
+    fn miss(&mut self, action: Action, error: Unavailable, now: Duration) {
+        self.live.missing = Some(action);
         self.live.missed = self.live.missed.saturating_add(1);
-        let wait = retry_delay(self.live.missed).max(retry_after.unwrap_or_default());
+        let wait = retry_delay(self.live.missed).max(error.retry_after.unwrap_or_default());
         self.live.call_at = now + wait;
     }
 
@@ -920,7 +945,11 @@ impl Machine {
             Some(work)
                 if work.opened && work.claim != Claim::None && !live.closed && !live.gone =>
             {
-                if state == State::Accepting && live.confirmed && live.missed == 0 {
+                if state == State::Accepting
+                    && live.confirmed
+                    && live.missed == 0
+                    && live.absent_since.is_none()
+                {
                     Admission::Open
                 } else {
                     Admission::Unknown

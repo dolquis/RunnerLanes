@@ -221,10 +221,12 @@ fn is_consistent(record: &Record) -> bool {
         return is_slot(&record.slot) && record.next_number > 0;
     };
     let claimed = matches!(work.claim, Claim::Runner(id) if id > 0);
+    let blocked = matches!(record.phase, Phase::Blocked { .. });
     is_slot(&record.slot)
         && (1..record.next_number).contains(&work.number)
         && work.runner_name == record.runner_name(work.number)
         && match work.stage {
+            Stage::Preparing | Stage::Registering if blocked => false,
             Stage::Preparing => work.worker.is_none() && work.claim == Claim::None,
             Stage::Registering => work.worker.is_some() && work.claim == Claim::Unconfirmed,
             Stage::HandedOver => work.worker.is_some() && claimed && !work.opened,
@@ -287,8 +289,9 @@ impl RecordFile {
         Self { path: path.into() }
     }
 
-    /// Read the record of `slot`. An error leaves the file as it is.
-    pub fn load(&self, slot: &str) -> Result<Record, RecordError> {
+    /// Read the record of `slot`. An error leaves the file as it is. Without the
+    /// lock, another supervisor could still change the record afterwards.
+    pub fn load(&self, _lock: &SupervisorLock, slot: &str) -> Result<Record, RecordError> {
         let file = File::open(&self.path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => RecordError::Missing,
             kind => RecordError::Io(kind),

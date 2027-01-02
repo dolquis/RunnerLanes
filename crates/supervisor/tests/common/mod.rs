@@ -64,6 +64,8 @@ pub struct Facts {
     pub served: u32,
     /// Registrations that the supervisor asked GitHub to create.
     mine: BTreeSet<u64>,
+    /// Numbers whose start reported success.
+    accepted: BTreeSet<u64>,
     next_id: u64,
     points: usize,
     pub crash_at: Option<usize>,
@@ -73,12 +75,16 @@ pub struct Facts {
     pub answered_id: Option<u64>,
     /// Every GitHub call fails.
     pub offline: bool,
-    pub listing_fails: bool,
     /// Inspecting answers "not found" for everything, as after lost access.
     pub hidden: bool,
     pub register: VecDeque<RegisterError>,
     /// An uncertain answer, although the registration was created.
     pub lose_answer: bool,
+    /// Answer a registration with the ID zero.
+    pub zero_id: bool,
+    /// Only reading the repository or removing a runner fails.
+    pub failing: &'static str,
+    pub retry_after: Option<Duration>,
     /// Accept a removal without performing it yet.
     pub delay_removal: bool,
     /// Assign a job between the inspection and the removal.
@@ -138,6 +144,7 @@ impl World {
             queued: 0,
             served: 0,
             mine: BTreeSet::new(),
+            accepted: BTreeSet::new(),
             next_id: 101,
             points: 0,
             crash_at: None,
@@ -145,10 +152,12 @@ impl World {
             origin: ORIGIN,
             answered_id: None,
             offline: false,
-            listing_fails: false,
             hidden: false,
             register: VecDeque::new(),
             lose_answer: false,
+            zero_id: false,
+            failing: "",
+            retry_after: None,
             delay_removal: false,
             assign_late: false,
             start: VecDeque::new(),
@@ -194,10 +203,11 @@ impl World {
         effect: impl FnOnce(&mut Facts) -> T,
     ) -> Result<T, Unavailable> {
         self.call(name, |w| {
-            let down = w.offline || (w.listing_fails && name == "list");
+            let down = w.offline || name == w.failing;
+            let retry_after = w.retry_after;
             (!down)
                 .then(|| effect(w))
-                .ok_or(Unavailable { retry_after: None })
+                .ok_or(Unavailable { retry_after })
         })
     }
 
@@ -265,10 +275,12 @@ impl World {
         });
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Nothing is left, apart from up to `areas` work areas whose start was
+    /// never confirmed.
+    pub fn is_empty(&self, areas: usize) -> bool {
         self.with(|w| {
             w.runners.is_empty()
-                && w.areas.is_empty()
+                && w.areas.len() <= areas
                 && w.processes.values().all(|p| *p == Process::Gone)
         })
     }
@@ -338,7 +350,7 @@ impl Registrar for World {
             if std::mem::take(&mut w.lose_answer) {
                 return Err(RegisterError::Uncertain);
             }
-            Ok((id, jit()))
+            Ok((if w.zero_id { 0 } else { id }, jit()))
         })
     }
 
@@ -476,6 +488,7 @@ impl WorkerHost for World {
                 w.processes.insert(work.number, Process::Waiting).is_none(),
                 "a number was used twice"
             );
+            w.accepted.insert(work.number);
             Ok(())
         });
         let input = started.map(|()| Input {
@@ -501,6 +514,7 @@ impl WorkerHost for World {
         self.call("clean", |w| {
             let process = w.processes.get(&number);
             assert!(matches!(process, None | Some(Process::Gone)));
+            assert!(w.accepted.contains(&number), "cleaned a foreign area");
             if w.clean_fails {
                 return Err(CleanFailed);
             }

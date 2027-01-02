@@ -2,7 +2,7 @@
 //!
 //! The synthetic world fails the test at once if two workers or registrations
 //! share the slot, a number repeats, a stranger is removed or the work area of
-//! a live worker is deleted.
+//! a live or unconfirmed worker is deleted.
 
 mod common;
 
@@ -14,6 +14,7 @@ use std::thread;
 /// One job for the first profile, a change of profile, one job for the second
 /// and a pause while it runs. Returns the number of points passed.
 fn run(rig: &mut Rig, exit_time: u64, crashes: &[usize]) -> usize {
+    let allowed = crashes.len();
     let mut crashes = crashes.iter().copied();
     rig.world.with(|w| {
         w.exit_time = secs(exit_time);
@@ -39,7 +40,7 @@ fn run(rig: &mut Rig, exit_time: u64, crashes: &[usize]) -> usize {
         } else if served < 2 && !last && saved.paused {
             rig.command(Command::Resume);
         } else if served == 2 && rig.state() == State::Paused {
-            assert!(world.is_empty());
+            assert!(world.is_empty(allowed));
             return world.with(|w| w.points());
         } else {
             rig.turn();

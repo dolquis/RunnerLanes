@@ -53,7 +53,7 @@ Bind a mutation's request ID to the peer, operation and arguments. A matching re
 
 ## Admission and recovery
 
-The [supervisor library](host-supervisor.md) implements these rules for synthetic adapters. Power and capacity checks are left to the platform adapters. The guide also lists [which races it closes for the selector](host-supervisor.md#what-this-closes-for-the-selector).
+The [supervisor library](host-supervisor.md) implements the slot, drain and recovery rules for synthetic adapters. After its own restart, it keeps a runner that is still alive and does not remove the acceptance label while it checks. The reaction to a wake and the power and capacity checks are left to the platform adapters. The guide also lists [which races it closes for the selector](host-supervisor.md#what-this-closes-for-the-selector).
 
 | Event | Service behavior | Evidence before reopening |
 | --- | --- | --- |

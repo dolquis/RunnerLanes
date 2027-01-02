@@ -69,7 +69,9 @@ fn records() -> Vec<Record> {
         Reason::RepositoryRefused,
         Reason::TooManyFailures,
     ] {
-        for work in [None, Some(work(Accepting, Claim::Runner(101)))] {
+        records.push(record(Phase::Blocked { reason, work: None }));
+        for (stage, claim) in &stages[2..] {
+            let work = Some(work(*stage, *claim));
             records.push(record(Phase::Blocked { reason, work }));
         }
     }
@@ -177,6 +179,20 @@ fn a_contradictory_record_is_damaged_even_with_a_correct_checksum() {
 }
 
 #[test]
+fn a_block_before_the_handover_is_damaged() {
+    for (stage, claim) in [
+        (Stage::Preparing, Claim::None),
+        (Stage::Registering, Claim::Unconfirmed),
+    ] {
+        let text = encode(&record(Phase::Blocked {
+            reason: Reason::UnknownWorker,
+            work: Some(work(stage, claim)),
+        }));
+        assert_eq!(decode(&text), Err(RecordError::Damaged));
+    }
+}
+
+#[test]
 fn a_newer_version_is_not_called_damaged() {
     let text = encode(&record(Phase::Idle));
     for newer in ["runnerlanes-record=2", "runnerlanes-record=10"] {
@@ -213,19 +229,19 @@ fn only_an_explicit_operation_creates_the_first_record() {
     let directory = Directory::new("first");
     let path = directory.0.join("record");
     let mut file = RecordFile::new(&path);
-    assert_eq!(file.load("slot-a"), Err(RecordError::Missing));
+    let lock = directory.lock();
+    assert_eq!(file.load(&lock, "slot-a"), Err(RecordError::Missing));
     assert!(!path.exists());
 
-    let lock = directory.lock();
     let first = Record::first("slot-a", native()).unwrap();
     file.initialize(&lock, &first).unwrap();
-    assert_eq!(file.load("slot-a"), Ok(first.clone()));
-    assert_eq!(file.load("slot-b"), Err(RecordError::OtherSlot));
+    assert_eq!(file.load(&lock, "slot-a"), Ok(first.clone()));
+    assert_eq!(file.load(&lock, "slot-b"), Err(RecordError::OtherSlot));
 
     let later = record(Phase::Idle);
     file.save(&later).unwrap();
     assert_eq!(file.initialize(&lock, &first), Err(RecordError::Exists));
-    assert_eq!(file.load("slot-a"), Ok(later));
+    assert_eq!(file.load(&lock, "slot-a"), Ok(later));
 }
 
 #[test]
@@ -233,6 +249,7 @@ fn a_damaged_file_is_kept_and_never_replaced() {
     let directory = Directory::new("damaged");
     let path = directory.0.join("record");
     let file = RecordFile::new(&path);
+    let lock = directory.lock();
     let long = "x".repeat(20_000);
     for content in [
         &b""[..],
@@ -241,16 +258,12 @@ fn a_damaged_file_is_kept_and_never_replaced() {
         long.as_bytes(),
     ] {
         fs::write(&path, content).unwrap();
-        assert_eq!(file.load("slot-a"), Err(RecordError::Damaged));
+        assert_eq!(file.load(&lock, "slot-a"), Err(RecordError::Damaged));
         let first = Record::first("slot-a", native()).unwrap();
-        let result = file.initialize(&directory_lock(&directory), &first);
+        let result = file.initialize(&lock, &first);
         assert_eq!(result, Err(RecordError::Exists));
         assert_eq!(fs::read(&path).unwrap(), content);
     }
-}
-
-fn directory_lock(directory: &Directory) -> SupervisorLock {
-    directory.lock()
 }
 
 #[test]
@@ -258,6 +271,7 @@ fn an_interrupted_write_leaves_the_previous_record() {
     let directory = Directory::new("interrupted");
     let path = directory.0.join("record");
     let mut file = RecordFile::new(&path);
+    let lock = directory.lock();
     let old = record(Phase::Idle);
     let new = record(Phase::Occupied(work(Stage::Preparing, Claim::None)));
     file.save(&old).unwrap();
@@ -266,14 +280,14 @@ fn an_interrupted_write_leaves_the_previous_record() {
     let unfinished = directory.0.join("record.new");
     for end in [0, 1, text.len() / 2, text.len()] {
         fs::write(&unfinished, &text[..end]).unwrap();
-        assert_eq!(file.load("slot-a"), Ok(old.clone()));
+        assert_eq!(file.load(&lock, "slot-a"), Ok(old.clone()));
     }
     file.save(&new).unwrap();
-    assert_eq!(file.load("slot-a"), Ok(new.clone()));
+    assert_eq!(file.load(&lock, "slot-a"), Ok(new.clone()));
     assert!(!unfinished.exists());
 
     // A failed write reports the error and keeps the record.
     fs::create_dir(&unfinished).unwrap();
     assert!(matches!(file.save(&old), Err(RecordError::Io(_))));
-    assert_eq!(file.load("slot-a"), Ok(new));
+    assert_eq!(file.load(&lock, "slot-a"), Ok(new));
 }

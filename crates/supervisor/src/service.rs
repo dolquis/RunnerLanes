@@ -59,8 +59,8 @@ where
     S: Store,
     C: Clock,
 {
-    /// Continue from the saved record. Holding the lock does not mean that the
-    /// slot is free.
+    /// Continue from the record that was loaded under this lock. Holding the lock
+    /// does not mean that the slot is free.
     pub fn new(
         lock: SupervisorLock,
         policy: Policy,
@@ -88,8 +88,8 @@ where
         self.machine.record()
     }
 
-    /// Change the intent and save it. If saving fails, the next turn tries
-    /// again before it acts.
+    /// Change the intent and save it. An error does not undo the change. The next
+    /// turn saves it before it acts.
     pub fn command(&mut self, command: Command) -> Result<(), S::Error> {
         let now = self.ports.clock.now();
         match command {
@@ -212,6 +212,7 @@ where
             Action::Close => Event::Closed(registrar.close(repository, runner(work), label)),
             Action::Remove => Event::Removed(registrar.remove(repository, runner(work))),
             Action::Clean => Event::Cleaned(host.clean(work.number)),
+            Action::Release => Event::Released,
         }
     }
 }
