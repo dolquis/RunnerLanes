@@ -25,7 +25,8 @@ pub struct Reply {
     pub status: Option<u16>,
     headers: String,
     body: Vec<u8>,
-    /// Announce one byte more than the body has.
+    /// Close the connection one byte before the end of the body, or inside the
+    /// headers if the status allows no body.
     cut: bool,
     /// Time before each byte of the body.
     pace: Duration,
@@ -90,6 +91,8 @@ impl Reply {
         if status != 204 {
             let length = self.body.len() + usize::from(self.cut);
             write!(stream, "content-length: {length}\r\n")?;
+        } else if self.cut {
+            return Ok(());
         }
         write!(stream, "\r\n")?;
         if self.pace.is_zero() {

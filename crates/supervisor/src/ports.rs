@@ -94,7 +94,9 @@ pub trait Registrar {
     /// its access gets the same answer, so this alone proves nothing.
     fn inspect(&mut self, listed: &Listed<'_>, runner: u64) -> Result<Option<Runner>, Unavailable>;
 
-    /// Every registration. Return an error unless all pages arrived and agree.
+    /// Every registration. Return an error unless all pages arrived and agree. If
+    /// the list changes while its pages are read, they can agree and still miss
+    /// one. The slot is therefore returned only after the worker is gone as well.
     fn list(&mut self, listed: &Listed<'_>) -> Result<Vec<Runner>, Unavailable>;
 
     /// Remove the label. Succeed if the label or the runner does not exist.

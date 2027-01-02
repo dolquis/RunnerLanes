@@ -164,20 +164,26 @@ fn bearer(credential: &Secret) -> Option<HeaderValue> {
 fn wait(status: u16, headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let number = |name| text(name).and_then(|text| text.trim().parse::<u64>().ok());
+    // Compare times from GitHub with each other, so a wrong local clock does not
+    // matter.
+    let now = text("date").and_then(seconds).unwrap_or_else(|| {
+        let now = now.duration_since(UNIX_EPOCH);
+        now.map_or(0, |now| now.as_secs())
+    });
+    let until_date = || {
+        let date = text("retry-after").and_then(seconds)?;
+        Some(date.saturating_sub(now))
+    };
     let until_reset = || {
         if number("x-ratelimit-remaining")? != 0 {
             return None;
         }
-        // Both times come from GitHub, so a wrong local clock does not matter.
-        let now = text("date").and_then(seconds).unwrap_or_else(|| {
-            let now = now.duration_since(UNIX_EPOCH);
-            now.map_or(0, |now| now.as_secs())
-        });
         number("x-ratelimit-reset")?
             .checked_sub(now)
             .filter(|seconds| *seconds > 0)
     };
     number("retry-after")
+        .or_else(until_date)
         .or_else(until_reset)
         .map(Duration::from_secs)
         .or((status == 403 || status == 429).then_some(SHORTEST_LIMIT))
@@ -225,6 +231,11 @@ fn seconds(date: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_gets_ten_seconds() {
+        assert_eq!(CONNECT, Duration::from_secs(10));
+    }
 
     #[test]
     fn dates_are_read() {
@@ -283,6 +294,22 @@ mod tests {
                 403,
                 &[none, ("x-ratelimit-reset", "784111777"), date],
                 Some(60),
+            ),
+            (
+                503,
+                &[("retry-after", "Sun, 06 Nov 1994 08:51:37 GMT"), date],
+                Some(120),
+            ),
+            // This date is over, which is the same as zero seconds.
+            (
+                503,
+                &[("retry-after", "Sun, 06 Nov 1994 08:49:07 GMT"), date],
+                Some(0),
+            ),
+            (
+                503,
+                &[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")],
+                Some(3600),
             ),
             (403, &[("retry-after", "soon")], Some(60)),
             (403, &[("retry-after", "-5")], Some(60)),

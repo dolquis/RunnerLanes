@@ -322,13 +322,16 @@ fn a_lost_answer_leads_to_no_second_request() {
     for operation in ALL {
         let cut = operation.success().cut();
         for reply in [Reply::hang_up(), cut] {
-            // The result of a change does not depend on its body.
-            let complete = reply.status.is_some() && matches!(operation, Open | Close | Remove);
+            // The status settles a change of the label. Its body is not read.
+            let settled = reply.status.is_some() && matches!(operation, Open | Close);
             let server = answering(operation, reply);
             let result = operation.run(&mut client(&server));
-            if !complete {
-                assert_eq!(result, operation.unknown(None));
-            }
+            let expected = if settled {
+                "Ok(())".into()
+            } else {
+                operation.unknown(None)
+            };
+            assert_eq!(result, expected, "{operation:?}");
             let requests = server.requests();
             assert_eq!(requests.len(), 1 + usize::from(operation.confirms()));
         }
@@ -399,6 +402,15 @@ fn a_private_repository_needs_two_matching_fields() {
             "{result}"
         );
     }
+}
+
+#[test]
+fn the_real_client_has_the_documented_limits() {
+    let client = GitHub::new(ORIGIN, names("synthetic/private"), Keys(None)).unwrap();
+    assert_eq!(client.listing, Duration::from_secs(120));
+    assert_eq!(REQUEST, Duration::from_secs(30));
+    assert_eq!((MAX_PAGES, PAGE_SIZE), (100, 100));
+    assert_eq!((MAX_PAGE, MAX_ANSWER), (4 * 1024 * 1024, 1024 * 1024));
 }
 
 #[test]

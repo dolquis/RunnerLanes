@@ -12,7 +12,7 @@ use runnerlanes_supervisor::lock::SupervisorLock;
 use runnerlanes_supervisor::ports::*;
 use runnerlanes_supervisor::record::{decode, encode};
 use runnerlanes_supervisor::service::{Command, Ports, Service, Turn};
-use runnerlanes_supervisor::state::{Profile, Record, State, Work, WorkerId};
+use runnerlanes_supervisor::state::{Profile, Record, State, Status, Work, WorkerId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
@@ -743,8 +743,12 @@ impl Rig {
         turn
     }
 
+    pub fn status(&self) -> Status {
+        self.service.as_ref().unwrap().status()
+    }
+
     pub fn state(&self) -> State {
-        self.service.as_ref().unwrap().status().state
+        self.status().state
     }
 
     /// Take turns until the condition holds.

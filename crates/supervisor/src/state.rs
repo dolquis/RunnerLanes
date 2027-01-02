@@ -429,9 +429,10 @@ struct Live {
     clean_at: Duration,
     call_at: Duration,
     ready_at: Duration,
-    /// GitHub asked for no call before this time. It outlives every change of
-    /// the stage and delays nothing that is done on this machine.
-    asked: Duration,
+    /// GitHub asked for no call before this time and has not answered since. It
+    /// outlives every change of the stage and delays nothing that is done on this
+    /// machine.
+    asked: Option<Duration>,
     /// Next time to remove the label. Its failures must not delay other calls.
     close_at: Duration,
     /// Consecutive failures to remove the label.
@@ -468,11 +469,12 @@ struct Live {
 
 impl Live {
     /// Nothing is known, apart from the wait that GitHub asked for.
-    fn after(asked: Duration) -> Self {
+    fn after(asked: Option<Duration>) -> Self {
+        let time = asked.unwrap_or_default();
         Self {
             asked,
-            call_at: asked,
-            close_at: asked,
+            call_at: time,
+            close_at: time,
             ..Self::default()
         }
     }
@@ -661,6 +663,20 @@ impl Machine {
 
     /// Record the result of the action that [`Machine::next`] named.
     pub fn apply(&mut self, event: Event, now: Duration) {
+        if matches!(
+            event,
+            Event::Listed(_)
+                | Event::Checked(_)
+                | Event::Registered(_)
+                | Event::Inspected(_)
+                | Event::Opened(_)
+                | Event::Closed(_)
+                | Event::Removed(_)
+        ) {
+            // GitHub was called again, so an earlier wait is over. A failure can
+            // start another one.
+            self.live.asked = None;
+        }
         match event {
             Event::Listed(Err(error)) => self.miss(Action::List, error, now),
             Event::Inspected(Err(error)) => {
@@ -819,7 +835,7 @@ impl Machine {
         if let LabelError::Unavailable(error) = error {
             self.miss(Action::Open, error, now);
             if now < end {
-                self.live.call_at = self.live.call_at.min(end).max(self.live.asked);
+                self.live.call_at = self.live.call_at.min(end).max(self.asked());
                 return;
             }
             self.live.missed = 0;
@@ -838,8 +854,8 @@ impl Machine {
         }
         self.live.unclosed = self.live.unclosed.saturating_add(1);
         self.live.looks = 2;
-        self.live.close_at = (now + retry_delay(self.live.unclosed)).max(self.live.asked);
-        self.live.call_at = self.live.call_at.max(self.live.asked);
+        self.live.close_at = (now + retry_delay(self.live.unclosed)).max(self.asked());
+        self.live.call_at = self.live.call_at.max(self.asked());
         self.live.removable = false;
     }
 
@@ -1049,7 +1065,7 @@ impl Machine {
         let call_at = now.max(if self.live.missed > 0 {
             self.live.call_at
         } else {
-            self.live.asked
+            self.asked()
         });
         self.live = Live {
             since: now,
@@ -1102,14 +1118,17 @@ impl Machine {
         self.live.missing = Some(action);
         self.live.missed = self.live.missed.saturating_add(1);
         self.wait(error.retry_after, now);
-        self.live.call_at = (now + retry_delay(self.live.missed)).max(self.live.asked);
+        self.live.call_at = (now + retry_delay(self.live.missed)).max(self.asked());
         self.live.close_at = self.live.close_at.max(self.live.call_at);
     }
 
-    /// Keep the wait that GitHub asked for. Any length is possible. An earlier
-    /// one is over, because GitHub was called again.
+    /// Keep the wait that GitHub asked for. Any length is possible.
     fn wait(&mut self, retry_after: Option<Duration>, now: Duration) {
-        self.live.asked = now.saturating_add(retry_after.unwrap_or_default());
+        self.live.asked = retry_after.map(|wait| now.saturating_add(wait));
+    }
+
+    fn asked(&self) -> Duration {
+        self.live.asked.unwrap_or_default()
     }
 
     fn work_mut(&mut self) -> Option<&mut Work> {
@@ -1151,7 +1170,10 @@ impl Machine {
             }
             _ => Admission::Closed,
         };
-        let unreachable = (live.missed > 0).then_some(Reason::GitHubUnavailable);
+        // A stage without a failure of its own can still wait for GitHub. While the
+        // label cannot be removed, that is the more exact reason.
+        let waits = live.asked.is_some() && live.unclosed == 0;
+        let unreachable = (live.missed > 0 || waits).then_some(Reason::GitHubUnavailable);
         let label = (live.unopened || live.unclosed > 0).then_some(Reason::LabelFailed);
         Status {
             state,
