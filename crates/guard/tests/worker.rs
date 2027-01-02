@@ -111,8 +111,8 @@ fn only_allowed_variables_reach_a_real_process() {
     let names: Vec<_> = text
         .lines()
         .filter_map(|line| line.strip_prefix("name="))
-        // macOS adds this to some processes by itself.
-        .filter(|name| *name != "__CF_USER_TEXT_ENCODING")
+        // macOS and the coverage runtime add these to a process by themselves.
+        .filter(|name| !["__CF_USER_TEXT_ENCODING", "__LLVM_PROFILE_RT_INIT_ONCE"].contains(name))
         .collect();
     assert!(names.contains(&ROLE));
     for name in names {

@@ -40,7 +40,7 @@ impl JitConfig {
         // Text that starts with `{` and a quote or white space begins like this.
         let object = body.starts_with("ew") || body.starts_with("ey");
         if encoded.len() > MAX_LEN
-            || encoded.len() % 4 != 0
+            || !encoded.len().is_multiple_of(4)
             || encoded.len() - body.len() > 2
             || !object
             || !body.bytes().all(base64)
