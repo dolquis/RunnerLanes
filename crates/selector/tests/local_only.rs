@@ -349,3 +349,268 @@ fn priority_decides_who_starts_first() {
         ["low=pc-windows:queued", "pc-only=pc-windows:assigned"]
     );
 }
+
+#[test]
+fn a_request_without_enough_time_is_not_started() {
+    let (setup, trusted) = (setup(&[LINUX]), trusted());
+    let first = |now| {
+        let Progress::Fetch(fetch) = start(&setup, &trusted, &LOCAL_ONLY, now) else {
+            panic!("expected a request");
+        };
+        fetch.reply(now, page(&[]))
+    };
+    let unavailable =
+        |p| matches!(p, Progress::Done(Err(failure)) if failure == Failure::LocalUnavailable);
+    // After the wait, 500 ms or 499 ms would remain.
+    assert!(matches!(first(ms(34_500)), Progress::Wait(_)));
+    assert!(unavailable(first(ms(34_501))));
+    for now in [39_501, 39_900, 50_000] {
+        let Progress::Wait(wait) = first(ms(30_000)) else {
+            panic!("expected a wait");
+        };
+        assert!(unavailable(wait.resume(ms(now))), "{now}");
+    }
+}
+
+#[test]
+fn a_check_that_fits_no_candidate_is_unplaceable() {
+    let wrong_system = Check {
+        candidates: &["pc-windows"],
+        ..LINUX
+    };
+    let wrong_tools = Check {
+        capabilities: &["gpu"],
+        fallback: "hosted-gpu",
+        ..LINUX
+    };
+    let gpu = Environment {
+        capabilities: &["gpu"],
+        ..env("hosted-gpu", LinuxX64)
+    };
+    for check in [wrong_system, wrong_tools] {
+        let policy = Policy {
+            fallbacks: Vec::leak(vec![env("hosted-linux", LinuxX64), gpu]),
+            ..policy(Vec::leak(vec![check]))
+        };
+        let setup = Setup::new(policy, BINDINGS, DEFAULT_LOCAL_WAIT).unwrap();
+        let outcome = run(&setup, LOCAL_ONLY, &[]);
+        assert_eq!(outcome.result, Err(Failure::Unplaceable));
+    }
+}
+
+// Two machines with two environments each, and two machines with one. Each
+// entry is the candidate, its machine and whether it runs Windows.
+const FLEET: [(&str, usize, bool); 6] = [
+    ("m-win", 0, true),
+    ("m-linux", 0, false),
+    ("n-win", 1, true),
+    ("n-linux", 1, false),
+    ("r-win", 2, true),
+    ("s-linux", 3, false),
+];
+
+fn fleet(checks: Vec<Check<'static>>) -> Setup<'static> {
+    let target = |windows| if windows { WindowsX64 } else { LinuxX64 };
+    let candidates = FLEET.map(|(id, _, windows)| env(id, target(windows)));
+    let machines = ["m", "n", "r", "s"];
+    let bindings = FLEET.map(|(id, machine, _)| bind(id, machines[machine], id));
+    let policy = Policy {
+        candidates: Vec::leak(candidates.into()),
+        ..policy(Vec::leak(checks))
+    };
+    Setup::new(policy, Vec::leak(bindings.into()), DEFAULT_LOCAL_WAIT).unwrap()
+}
+
+/// `states` holds 0 for idle, 1 for busy, 2 for closed and 3 for missing.
+fn fleet_page(states: [usize; 6]) -> Reply<'static> {
+    let seen = FLEET.iter().zip(states).enumerate();
+    let runners: Vec<_> = seen
+        .filter_map(|(id, (&(name, _, windows), state))| {
+            let os = if windows { "Windows" } else { "Linux" };
+            observed(runner(id as u64, os, "X64", name), state)
+        })
+        .collect();
+    page(&runners)
+}
+
+fn fleet_check(
+    id: &'static str,
+    candidates: &'static [&'static str],
+    priority: u8,
+) -> Check<'static> {
+    let kind = if candidates[0].ends_with("win") {
+        WINDOWS
+    } else {
+        LINUX
+    };
+    Check {
+        id,
+        candidates,
+        priority,
+        ..kind
+    }
+}
+
+#[test]
+fn priority_outranks_input_order_across_combinations() {
+    let setup = fleet(vec![
+        fleet_check("a", &["m-win", "r-win"], 9),
+        fleet_check("b", &["m-linux", "s-linux"], 9),
+        fleet_check("c", &["n-win", "r-win"], 9),
+        fleet_check("w", &["m-linux", "n-linux"], 0),
+    ]);
+    let listing = fleet_page([0, 0, 0, 0, 1, 1]);
+    assert_eq!(
+        show(&listed(&setup, LOCAL_ONLY, &[listing])),
+        [
+            "a=r-win:queued",
+            "b=m-linux:assigned",
+            "c=n-win:assigned",
+            "w=m-linux:queued"
+        ]
+    );
+}
+
+// Whether the checks in `mask` can start together on distinct idle runners.
+fn can_start(checks: &[Check], mask: usize, idle: &[usize]) -> bool {
+    let Some(check) = (0..checks.len()).find(|c| mask >> c & 1 == 1) else {
+        return true;
+    };
+    idle.iter().enumerate().any(|(at, &slot)| {
+        let mut rest = idle.to_vec();
+        rest.remove(at);
+        checks[check].candidates.contains(&FLEET[slot].0)
+            && can_start(checks, mask & !(1 << check), &rest)
+    })
+}
+
+/// Checks by falling priority. Equal priorities keep the input order.
+fn by_priority(checks: &[Check]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..checks.len()).collect();
+    order.sort_by(|&a, &b| checks[b].priority.cmp(&checks[a].priority).then(a.cmp(&b)));
+    order
+}
+
+/// Try every choice of environments and every set of checks. Return the runners
+/// of the best choice and the checks that start, by position.
+fn best_choice(checks: &[Check], states: [usize; 6]) -> Option<(Vec<usize>, Vec<bool>)> {
+    let accepts = |check: &Check, slot: usize| check.candidates.contains(&FLEET[slot].0);
+    let usable = |slot: usize| {
+        let sibling = |other: usize| other != slot && FLEET[other].1 == FLEET[slot].1;
+        states[slot] <= 1
+            && !(0..6).any(|other| sibling(other) && states[other] == 1)
+            && checks.iter().any(|check| accepts(check, slot))
+    };
+    let mut choices = vec![vec![]];
+    for machine in 0..4 {
+        let on = |&slot: &usize| FLEET[slot].1 == machine && usable(slot);
+        let slots: Vec<usize> = (0..6).filter(on).collect();
+        if !slots.is_empty() {
+            let extend = |choice: &Vec<usize>| {
+                let choice = choice.clone();
+                slots
+                    .clone()
+                    .into_iter()
+                    .map(move |s| [&choice[..], &[s]].concat())
+            };
+            choices = choices.iter().flat_map(extend).collect::<Vec<_>>();
+        }
+    }
+
+    let order = by_priority(checks);
+    let mut top: (usize, Vec<u8>, Vec<bool>) = Default::default();
+    let mut best = None;
+    for choice in choices {
+        let served = |check: &Check| choice.iter().any(|&slot| accepts(check, slot));
+        if !checks.iter().all(served) {
+            continue;
+        }
+        let idle: Vec<usize> = choice.iter().copied().filter(|&s| states[s] == 0).collect();
+        for mask in 0..1_usize << checks.len() {
+            if !can_start(checks, mask, &idle) {
+                continue;
+            }
+            let starts: Vec<bool> = (0..checks.len()).map(|c| mask >> c & 1 == 1).collect();
+            let ranked: Vec<usize> = order.iter().copied().filter(|&c| starts[c]).collect();
+            let key = (
+                ranked.len(),
+                ranked.iter().map(|&c| checks[c].priority).collect(),
+                order.iter().map(|&c| starts[c]).collect(),
+            );
+            if best.is_none() || key > top {
+                top = key;
+                best = Some((choice.clone(), starts));
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn combinations_match_an_independent_search() {
+    const KINDS: [&[&str]; 5] = [
+        &["m-win", "r-win"],
+        &["m-linux", "s-linux"],
+        &["n-win", "r-win"],
+        &["m-linux", "n-linux"],
+        &["m-win", "n-win"],
+    ];
+    const IDS: [&str; 4] = ["a", "b", "c", "d"];
+    let (mut placed, mut failed) = (0, 0);
+    for size in 1..=4_u32 {
+        for number in 0..10_usize.pow(size) {
+            let make = |at: u32| {
+                let digit = number / 10_usize.pow(at) % 10;
+                let priority = (digit / 5 * 9) as u8;
+                fleet_check(IDS[at as usize], KINDS[digit % 5], priority)
+            };
+            let checks: Vec<Check> = (0..size).map(make).collect();
+            let setup = fleet(checks.clone());
+            // Four checks use one state, so that the test stays quick.
+            let states = [[0, 0, 0, 0, 1, 1], [1, 0, 0, 0, 1, 0], [0, 2, 0, 0, 0, 1]];
+            let more = [[0, 0, 0, 1, 0, 0], [3, 0, 0, 0, 1, 1], [0, 1, 2, 0, 0, 1]];
+            let all = [states, more].concat();
+            for &states in &all[..if size == 4 { 1 } else { all.len() }] {
+                let outcome = listed(&setup, LOCAL_ONLY, &[fleet_page(states)]);
+                let case = || format!("{} {states:?} {outcome:?}", number);
+                let Some((choice, starts)) = best_choice(&checks, states) else {
+                    assert!(outcome.result.is_err(), "{}", case());
+                    failed += 1;
+                    continue;
+                };
+                let choices = outcome.result.as_ref().unwrap();
+                let slot = |check: usize| match choices[check].route {
+                    CheckRoute::Local(id) => FLEET.iter().position(|f| f.0 == id).unwrap(),
+                    CheckRoute::Hosted(_) => panic!("{}", case()),
+                };
+                let mut load = [0; 6];
+                for &chosen in &choice {
+                    load[chosen] = states[chosen];
+                }
+                for check in (0..checks.len()).filter(|&c| starts[c]) {
+                    assert_eq!(choices[check].reason.to_string(), "assigned", "{}", case());
+                    assert!(choice.contains(&slot(check)), "{}", case());
+                    assert!(checks[check].candidates.contains(&FLEET[slot(check)].0));
+                    load[slot(check)] += 1;
+                    assert_eq!(load[slot(check)], 1, "{}", case());
+                }
+                for check in by_priority(&checks) {
+                    if starts[check] {
+                        continue;
+                    }
+                    let fits = |s: &&usize| checks[check].candidates.contains(&FLEET[**s].0);
+                    let expected = *choice
+                        .iter()
+                        .filter(fits)
+                        .min_by_key(|s| load[**s])
+                        .unwrap();
+                    assert_eq!(slot(check), expected, "{}", case());
+                    assert_eq!(choices[check].reason, Reason::Queued, "{}", case());
+                    load[expected] += 1;
+                }
+                placed += 1;
+            }
+        }
+    }
+    assert!(placed > 1000 && failed > 100, "{placed} {failed}");
+}

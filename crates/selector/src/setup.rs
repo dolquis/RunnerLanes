@@ -3,20 +3,34 @@
 use runnerlanes_planner::{
     plan_checks, CheckRoute, Decision, Machine, Policy, PolicyError, Snapshot, Target, ValidPolicy,
 };
+use std::fmt;
 use std::time::Duration;
 
 pub const DEFAULT_LOCAL_WAIT: Duration = Duration::from_secs(40);
 pub const MAX_LOCAL_WAIT: Duration = Duration::from_secs(60);
 
+/// Labels that GitHub gives to runners by itself. They say nothing about the
+/// purpose of a runner or whether it accepts work.
+const RESERVED_LABELS: [&str; 7] = [
+    "self-hosted",
+    "windows",
+    "linux",
+    "macos",
+    "x64",
+    "arm",
+    "arm64",
+];
+
 /// Where one policy candidate runs and how to recognize its registration.
 ///
 /// Labels are compared as whole names without regard to ASCII case, as GitHub
 /// does when it routes a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'p> {
     /// An ID from [`Policy::candidates`].
     pub candidate: &'p str,
-    /// Numeric ID of the repository that the runner is registered with.
+    /// Numeric ID of the repository that the runner is registered with. The
+    /// guard's policy must allow it too. This library does not compare them.
     pub repository: u64,
     /// The physical machine. Candidates on one machine share its slot.
     pub machine: &'p str,
@@ -24,6 +38,15 @@ pub struct Binding<'p> {
     pub purpose: &'p str,
     /// Label that is present only while the runner accepts new work.
     pub acceptance: &'p str,
+}
+
+// Machine names and labels are private. Policy IDs are not.
+impl fmt::Debug for Binding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Binding")
+            .field("candidate", &self.candidate)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The first problem found. Numbers are positions in the caller's own lists.
@@ -40,7 +63,8 @@ pub enum SetupError {
     UnsafeCheckId {
         check: usize,
     },
-    /// A name or label in the binding is unsafe, or its two labels are equal.
+    /// A name or label in the binding is unsafe, its two labels are equal, one
+    /// of them is a default label of GitHub, or the repository ID is zero.
     InvalidBinding {
         binding: usize,
     },
@@ -105,7 +129,17 @@ impl<'p> Setup<'p> {
         let mut machines: Vec<Vec<usize>> = Vec::new();
         for (binding, new) in bindings.iter().enumerate() {
             let names = [new.machine, new.purpose, new.acceptance];
-            if !names.into_iter().all(is_safe) || new.purpose.eq_ignore_ascii_case(new.acceptance) {
+            let reserved = |label: &str| {
+                RESERVED_LABELS
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(label))
+            };
+            if !names.into_iter().all(is_safe)
+                || new.purpose.eq_ignore_ascii_case(new.acceptance)
+                || reserved(new.purpose)
+                || reserved(new.acceptance)
+                || new.repository == 0
+            {
                 return Err(InvalidBinding { binding });
             }
             let mut defined = policy.candidates.iter();

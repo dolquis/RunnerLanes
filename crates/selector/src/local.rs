@@ -45,18 +45,24 @@ pub(crate) fn place<'p>(setup: &Setup<'p>, sightings: &[Sighting]) -> Option<Vec
     let options = options(setup, |binding| {
         sightings[binding].accepting && !blocked(setup, sightings, binding)
     });
-    let mut order: Vec<usize> = (0..setup.policy.checks.len()).collect();
-    order.sort_by_key(|&check| Reverse(setup.policy.checks[check].priority));
+    let checks = setup.policy.checks;
+    let mut order: Vec<usize> = (0..checks.len()).collect();
+    order.sort_by_key(|&check| Reverse(checks[check].priority));
 
-    // Use as many idle machines as possible, then favor higher priorities. The
-    // first combination wins a tie.
+    // Start as many checks as possible, then prefer the higher priorities among
+    // them, then the earlier checks of equal priority. The first combination
+    // wins a tie.
     let mut best = None;
     for chosen in covers(setup, &options) {
         let idle = |binding: usize| chosen.contains(&binding) && !sightings[binding].busy;
         let plan = setup.plan(idle);
         let placed = |check: usize| matches!(plan[check].route, CheckRoute::Local(_));
+        let started = order.iter().copied().filter(|&check| placed(check));
         let score = (
-            order.iter().filter(|&&check| placed(check)).count(),
+            started.clone().count(),
+            started
+                .map(|check| checks[check].priority)
+                .collect::<Vec<_>>(),
             order.iter().map(|&check| placed(check)).collect::<Vec<_>>(),
         );
         if best.as_ref().is_none_or(|(top, _, _)| score > *top) {
@@ -83,7 +89,7 @@ pub(crate) fn place<'p>(setup: &Setup<'p>, sightings: &[Sighting]) -> Option<Vec
         .collect();
     for check in order {
         let choice = &mut choices[check];
-        let fixed = setup.policy.checks[check].candidates.is_empty();
+        let fixed = checks[check].candidates.is_empty();
         if fixed || matches!(choice.route, CheckRoute::Local(_)) {
             continue;
         }
@@ -116,17 +122,19 @@ fn options(setup: &Setup<'_>, usable: impl Fn(usize) -> bool) -> Options {
 }
 
 /// Every way to pick one environment per machine that serves all local checks.
+/// Machines and environments keep the order of the configuration, and the last
+/// machine varies first.
 fn covers<'s>(setup: &'s Setup<'_>, options: &'s Options) -> impl Iterator<Item = Vec<usize>> + 's {
     let groups: Vec<&Vec<usize>> = options.iter().filter(|group| !group.is_empty()).collect();
     let combinations = groups.iter().map(|group| group.len()).product::<usize>();
     (0..combinations)
         .map(move |mut number| {
-            let pick = |group: &&Vec<usize>| {
-                let binding = group[number % group.len()];
+            let mut chosen = vec![0; groups.len()];
+            for (slot, group) in groups.iter().enumerate().rev() {
+                chosen[slot] = group[number % group.len()];
                 number /= group.len();
-                binding
-            };
-            groups.iter().map(pick).collect::<Vec<_>>()
+            }
+            chosen
         })
         .filter(|chosen| {
             setup.policy.checks.iter().enumerate().all(|(check, c)| {

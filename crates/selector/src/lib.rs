@@ -17,8 +17,8 @@ mod setup;
 pub use inventory::{Label, Page, Reply, Runner, Unreadable, MAX_AGE, MAX_PAGES, PAGE_SIZE};
 pub use local::MAX_COMBINATIONS;
 pub use session::{
-    start, Fetch, Progress, Wait, AUTO_BUDGET, LOCAL_INTERVAL, MAX_RELISTS, RELIST_INTERVAL,
-    REQUEST_TIMEOUT,
+    start, Fetch, Progress, Wait, AUTO_BUDGET, LOCAL_INTERVAL, MAX_RELISTS, MIN_REQUEST_TIME,
+    RELIST_INTERVAL, REQUEST_TIMEOUT,
 };
 pub use setup::{Binding, Setup, SetupError, DEFAULT_LOCAL_WAIT, MAX_LOCAL_WAIT};
 
@@ -78,7 +78,8 @@ pub enum Failure {
     /// Local-only mode cannot tell machines or registrations apart.
     AmbiguousInventory,
     /// Waiting cannot help. Even with every machine idle, the checks need more
-    /// environments than the machines can run one at a time.
+    /// environments than the machines can run one at a time, or a check has no
+    /// candidate that fits it and belongs to the requesting repository.
     Unplaceable,
     /// At the end of the wait, a needed runner was still missing, offline or
     /// closed, or its machine was busy in another environment.

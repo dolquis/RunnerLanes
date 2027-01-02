@@ -1,13 +1,15 @@
 //! One batch from the trust decision to its routes, under one deadline.
 //!
 //! Times are measured from the moment the selector job began its work, so the
-//! lookup behind the trust decision counts as well.
+//! lookup behind the trust decision counts as well. Take every `now` from one
+//! monotonic clock. A time that runs backwards is treated as a timeout.
 
 use crate::inventory::{Listing, Reply, Unreadable};
 use crate::setup::Setup;
 use crate::{local, Choice, Failure, Reason};
 use runnerlanes_guard::trust::{self, Admitted, Refusal, Request};
 use runnerlanes_planner::{CheckRoute, Decision, Reason as Planner};
+use std::fmt;
 use std::time::Duration;
 
 /// Limit for automatic mode, shared by every request and wait of the batch.
@@ -16,6 +18,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Pause before automatic mode lists again for a runner that is registering.
 pub const RELIST_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_RELISTS: usize = 2;
+/// Least time that must remain for a request after a wait.
+pub const MIN_REQUEST_TIME: Duration = Duration::from_millis(500);
 /// Pause between listings in local-only mode.
 pub const LOCAL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -29,7 +33,6 @@ pub enum Progress<'s, 'p> {
 
 /// Request one page. This is the only step that needs the management credential,
 /// so a refused request never leads to it.
-#[derive(Debug)]
 pub struct Fetch<'s, 'p> {
     run: Run<'s, 'p>,
     listing: Listing,
@@ -39,21 +42,36 @@ pub struct Fetch<'s, 'p> {
 }
 
 /// Do nothing for a while, then call [`Wait::resume`].
-#[derive(Debug)]
 pub struct Wait<'s, 'p> {
     run: Run<'s, 'p>,
+    started: Duration,
     duration: Duration,
 }
 
-#[derive(Debug)]
+// Output for diagnostics must not show machines, labels or runner IDs.
+impl fmt::Debug for Fetch<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetch")
+            .field("page", &self.page)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Wait<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Wait")
+            .field("duration", &self.duration)
+            .finish_non_exhaustive()
+    }
+}
+
 struct Run<'s, 'p> {
     setup: &'s Setup<'p>,
     admitted: Admitted<'s>,
     local_only: bool,
     deadline: Duration,
     relists: usize,
-    /// The last complete listing in automatic mode.
-    complete: Option<Listing>,
 }
 
 /// Begin a batch `now` after the selector job started its work.
@@ -97,7 +115,6 @@ pub fn start<'s, 'p>(
             AUTO_BUDGET
         },
         relists: 0,
-        complete: None,
     }
     .list(now)
 }
@@ -119,7 +136,8 @@ impl<'s, 'p> Fetch<'s, 'p> {
 
     /// Report the outcome at `now`. A reply after the timeout is not used.
     pub fn reply(mut self, now: Duration, reply: Reply<'_>) -> Progress<'s, 'p> {
-        let late = now.saturating_sub(self.started) > self.timeout;
+        let took = now.checked_sub(self.started);
+        let late = took.is_none_or(|took| took > self.timeout);
         let page = if late {
             Err(Unreadable::TimedOut)
         } else {
@@ -131,7 +149,7 @@ impl<'s, 'p> Fetch<'s, 'p> {
                 let page = self.page + 1;
                 self.run.fetch(self.listing, page, now)
             }
-            Err(cause) => self.run.unreadable(cause, now),
+            Err(cause) => self.run.unreadable(cause),
         }
     }
 }
@@ -141,8 +159,18 @@ impl<'s, 'p> Wait<'s, 'p> {
         self.duration
     }
 
+    /// List again at `now`. If too little time is left, the batch ends here.
     pub fn resume(self, now: Duration) -> Progress<'s, 'p> {
-        self.run.list(now)
+        if now < self.started {
+            return self.run.unreadable(Unreadable::TimedOut);
+        }
+        if self.run.allows_request(now) {
+            return self.run.list(now);
+        }
+        if self.run.local_only {
+            return Progress::Done(Err(Failure::LocalUnavailable));
+        }
+        self.run.unreadable(Unreadable::TimedOut)
     }
 }
 
@@ -155,7 +183,7 @@ impl<'s, 'p> Run<'s, 'p> {
     fn fetch(self, listing: Listing, page: usize, now: Duration) -> Progress<'s, 'p> {
         let timeout = REQUEST_TIMEOUT.min(self.deadline.saturating_sub(now));
         if timeout.is_zero() {
-            return self.unreadable(Unreadable::TimedOut, now);
+            return self.unreadable(Unreadable::TimedOut);
         }
         Progress::Fetch(Fetch {
             run: self,
@@ -166,9 +194,14 @@ impl<'s, 'p> Run<'s, 'p> {
         })
     }
 
-    fn wait(self, duration: Duration) -> Progress<'s, 'p> {
+    fn allows_request(&self, now: Duration) -> bool {
+        self.deadline.saturating_sub(now) >= MIN_REQUEST_TIME
+    }
+
+    fn wait(self, now: Duration, duration: Duration) -> Progress<'s, 'p> {
         Progress::Wait(Wait {
             run: self,
+            started: now,
             duration,
         })
     }
@@ -177,11 +210,10 @@ impl<'s, 'p> Run<'s, 'p> {
         if self.local_only {
             return self.decide_local(&listing, now);
         }
-        let in_time = now + RELIST_INTERVAL < self.deadline;
+        let in_time = self.allows_request(now + RELIST_INTERVAL);
         if in_time && self.relists < MAX_RELISTS && self.registering(&listing) {
             self.relists += 1;
-            self.complete = Some(listing);
-            return self.wait(RELIST_INTERVAL);
+            return self.wait(now, RELIST_INTERVAL);
         }
         Progress::Done(Ok(self.automatic(&listing)))
     }
@@ -193,8 +225,8 @@ impl<'s, 'p> Run<'s, 'p> {
         if let Some(choices) = local::place(self.setup, &listing.sightings) {
             return Progress::Done(Ok(choices));
         }
-        if now + LOCAL_INTERVAL < self.deadline {
-            return self.wait(LOCAL_INTERVAL);
+        if self.allows_request(now + LOCAL_INTERVAL) {
+            return self.wait(now, LOCAL_INTERVAL);
         }
         Progress::Done(Err(Failure::LocalUnavailable))
     }
@@ -232,16 +264,13 @@ impl<'s, 'p> Run<'s, 'p> {
             .any(|(other, sighting)| sighting.busy && other.machine == machine)
     }
 
-    /// A failed repeat does not spoil the complete listing before it. Pages of
-    /// two listings are never combined.
-    fn unreadable(self, cause: Unreadable, now: Duration) -> Progress<'s, 'p> {
+    /// A failed repeat counts like a failed first listing. The listing before it
+    /// may already be wrong, so it no longer supports a local route.
+    fn unreadable(self, cause: Unreadable) -> Progress<'s, 'p> {
         if self.local_only {
             return Progress::Done(Err(Failure::Unreadable(cause)));
         }
-        Progress::Done(Ok(match &self.complete {
-            Some(listing) if listing.is_fresh(now) => self.automatic(listing),
-            _ => all_hosted(self.setup, Reason::Unreadable(cause)),
-        }))
+        Progress::Done(Ok(all_hosted(self.setup, Reason::Unreadable(cause))))
     }
 }
 

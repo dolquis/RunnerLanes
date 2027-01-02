@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use runnerlanes_guard::trust::Request;
+use runnerlanes_guard::trust::{Policy, Request};
 use runnerlanes_planner::{Check, CheckRoute, Target::*};
 use runnerlanes_selector::*;
 use std::time::Duration;
@@ -411,10 +411,11 @@ fn every_page_is_needed_and_must_agree() {
         .map(|first| part(300, &strangers(first, 100)))
         .into();
     let outcome = listed(&setup, AUTO, &[full, vec![part(300, &[])]].concat());
-    // The runner is missing, so the complete listing is followed by a repeat.
+    // The runner is missing, so the complete listing is followed by a repeat,
+    // which fails here.
     let pages = [Did::Fetched(1), Did::Fetched(2), Did::Fetched(3)];
     assert_eq!(outcome.did[..3], pages);
-    assert_eq!(show(&outcome), ["linux=hosted-linux:not_accepting"]);
+    assert_eq!(show(&outcome), ["linux=hosted-linux:incomplete"]);
 }
 
 #[test]
@@ -467,35 +468,168 @@ fn only_a_missing_registration_that_would_add_a_local_check_is_awaited() {
 }
 
 #[test]
-fn a_failed_repeat_keeps_the_fresh_listing_before_it() {
+fn a_failed_repeat_sends_the_whole_batch_to_hosted() {
     let setup = setup(PAIR);
     let first = page(&[pc_linux()]);
-    let kept = [
-        "windows=hosted-windows:not_accepting",
-        "linux=pc-linux:assigned",
-    ];
-    for second in [
-        status(429, false),
-        Reply::TimedOut,
-        part(2, &[pc_windows()]),
+    for (second, code) in [
+        (status(403, false), "access_denied"),
+        (status(429, false), "rate_limited"),
+        (Reply::TimedOut, "timed_out"),
+        // The repeat shows that the first listing is no longer true.
+        (part(2, &[busy(pc_linux())]), "incomplete"),
     ] {
         let outcome = listed(&setup, AUTO, &[first, second]);
-        assert_eq!(show(&outcome), kept);
+        assert_eq!(
+            show(&outcome),
+            [
+                format!("windows=hosted-windows:{code}"),
+                format!("linux=hosted-linux:{code}"),
+            ]
+        );
+        assert_eq!(outcome.did.len(), 3);
     }
-    // By the time the repeat fails, the first listing is older than the limit.
-    let old = Reply::Page(Page {
-        age: Some(ms(4000)),
-        total_count: 1,
-        runners: Vec::leak(vec![pc_linux()]),
-    });
-    let outcome = listed(&setup, AUTO, &[old, status(429, false)]);
+}
+
+/// The wait that follows a complete listing without the needed runner.
+fn waiting<'s>(
+    setup: &'s Setup<'static>,
+    trusted: &'s Policy,
+    request: Request,
+    now: Duration,
+) -> Wait<'s, 'static> {
+    let Progress::Fetch(fetch) = start(setup, trusted, &request, now) else {
+        panic!("expected a request");
+    };
+    let Progress::Wait(wait) = fetch.reply(now, page(&[pc_windows()])) else {
+        panic!("expected a wait");
+    };
+    wait
+}
+
+#[test]
+fn a_wait_that_overruns_ends_the_batch() {
+    let (setup, trusted) = (setup(PAIR), trusted());
+    for now in [3501, 4000, 4500] {
+        let wait = waiting(&setup, &trusted, AUTO, ms(100));
+        let Progress::Done(Ok(choices)) = wait.resume(ms(now)) else {
+            panic!("expected a result at {now}");
+        };
+        let timed_out = Reason::Unreadable(Unreadable::TimedOut);
+        assert!(choices.iter().all(|choice| choice.reason == timed_out));
+    }
+    let wait = waiting(&setup, &trusted, AUTO, ms(100));
+    assert!(matches!(wait.resume(ms(3500)), Progress::Fetch(_)));
+}
+
+#[test]
+fn a_clock_that_runs_backwards_is_a_timeout() {
+    let (setup, trusted) = (common::setup(&[LINUX]), trusted());
+    for (request, hosted) in [(AUTO, true), (LOCAL_ONLY, false)] {
+        let Progress::Fetch(fetch) = start(&setup, &trusted, &request, ms(1900)) else {
+            panic!("expected a request");
+        };
+        let replied = fetch.reply(ms(1899), page(&[pc_linux()]));
+        let resumed = waiting(&setup, &trusted, request, ms(100)).resume(ms(99));
+        for progress in [replied, resumed] {
+            match progress {
+                Progress::Done(Ok(choices)) if hosted => {
+                    assert_eq!(choices[0].reason, Reason::Unreadable(Unreadable::TimedOut));
+                }
+                Progress::Done(Err(failure)) if !hosted => {
+                    assert_eq!(failure, Failure::Unreadable(Unreadable::TimedOut));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reply_at_the_limit_is_still_used() {
+    let setup = setup(&[LINUX]);
+    for (time, expected) in [
+        (2000, "linux=pc-linux:assigned"),
+        (2001, "linux=hosted-linux:timed_out"),
+    ] {
+        let outcome = run(&setup, AUTO, &[(ms(time), page(&[pc_linux()]))]);
+        assert_eq!(show(&outcome), [expected]);
+    }
+}
+
+#[test]
+fn a_mislabeled_registration_occupies_the_machine_it_names() {
+    let setup = setup(&[WINDOWS]);
+    let wrong = Runner {
+        id: 9,
+        os: "Linux",
+        ..closed(pc_windows())
+    };
+    let hosted = ["windows=hosted-windows:not_accepting"];
+    for other in [offline(busy(wrong)), offline(busy(pc_linux()))] {
+        let outcome = listed(&setup, AUTO, &[page(&[pc_windows(), other])]);
+        assert_eq!(show(&outcome), hosted);
+    }
+    let outcome = listed(&setup, AUTO, &[page(&[pc_windows(), busy(wrong)])]);
     assert_eq!(
         show(&outcome),
-        [
-            "windows=hosted-windows:rate_limited",
-            "linux=hosted-linux:rate_limited"
-        ]
+        ["windows=hosted-windows:ambiguous_inventory"]
     );
+    // Alone and idle, it is present but never chosen.
+    let open = Runner {
+        os: "Linux",
+        ..pc_windows()
+    };
+    let absent = offline(box_windows());
+    let outcome = listed(&setup, AUTO, &[page(&[open, absent])]);
+    assert_eq!(show(&outcome), hosted);
+    assert_eq!(outcome.did, [Did::Fetched(1)]);
+}
+
+#[test]
+fn an_ambiguous_listing_is_not_awaited() {
+    let twin = Runner {
+        id: 9,
+        ..pc_windows()
+    };
+    let outcome = listed(&setup(PAIR), AUTO, &[page(&[pc_windows(), twin])]);
+    assert_eq!(show(&outcome)[1], "linux=hosted-linux:ambiguous_inventory");
+    assert_eq!(outcome.did, [Did::Fetched(1)]);
+}
+
+#[test]
+fn diagnostics_do_not_show_machines_labels_or_runners() {
+    let bindings = Vec::leak(vec![
+        bind("pc-windows", "secret-a", "secret-b"),
+        bind("pc-linux", "secret-a", "secret-c"),
+        bind("box-windows", "secret-d", "secret-e"),
+    ]);
+    let setup = Setup::new(policy(PAIR), bindings, DEFAULT_LOCAL_WAIT).unwrap();
+    let trusted = trusted();
+    let odd = Runner {
+        id: 987_654,
+        os: "secret-os",
+        status: "secret-status",
+        ..runner(0, "", "X64", "secret-b")
+    };
+    let fetch = start(&setup, &trusted, &AUTO, ms(0));
+    let mut shown = vec![
+        format!("{setup:?} {:?}", bindings[0]),
+        format!("{fetch:?}"),
+        format!("{:?} {odd:?} {:?}", page(&[odd]), odd.labels),
+    ];
+    let Progress::Fetch(fetch) = fetch else {
+        panic!("expected a request");
+    };
+    let wait = fetch.reply(ms(0), page(&[]));
+    assert!(matches!(wait, Progress::Wait(_)));
+    shown.push(format!("{wait:?}"));
+    for text in shown {
+        assert!(
+            !text.contains("secret") && !text.contains("987654"),
+            "{text}"
+        );
+        assert!(!text.contains("self-hosted"), "{text}");
+    }
 }
 
 #[test]
@@ -666,6 +800,38 @@ fn a_bad_setup_is_an_error() {
     ] {
         assert_eq!(new(&[windows, linux, third]), Err(error));
     }
+    // GitHub adds these labels itself, so they cannot carry a meaning here.
+    for name in [
+        "self-hosted",
+        "Windows",
+        "linux",
+        "macOS",
+        "X64",
+        "ARM",
+        "arm64",
+    ] {
+        for third in [
+            Binding {
+                purpose: name,
+                ..other
+            },
+            Binding {
+                acceptance: name,
+                ..other
+            },
+        ] {
+            let error = InvalidBinding { binding: 2 };
+            assert_eq!(new(&[windows, linux, third]), Err(error), "{name}");
+        }
+    }
+    let nowhere = Binding {
+        repository: 0,
+        ..other
+    };
+    assert_eq!(
+        new(&[windows, linux, nowhere]),
+        Err(InvalidBinding { binding: 2 })
+    );
     assert_eq!(
         new(&[windows, linux]),
         Err(UnboundCandidate { candidate: 2 })
@@ -704,5 +870,5 @@ fn a_bad_setup_is_an_error() {
     assert_eq!(result.unwrap_err(), UnsafeFallbackId { fallback: 0 });
     let version = runnerlanes_planner::Policy { version: 2, ..good };
     let result = Setup::new(version, BINDINGS, DEFAULT_LOCAL_WAIT);
-    assert!(matches!(result.unwrap_err(), Policy(_)));
+    assert!(matches!(result.unwrap_err(), SetupError::Policy(_)));
 }

@@ -13,7 +13,7 @@ pub const MAX_PAGES: usize = 3;
 /// Oldest evidence that may support a local route.
 pub const MAX_AGE: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Label<'r> {
     pub name: &'r str,
     /// GitHub's `read-only` type. Other labels are the runner's own claim.
@@ -21,7 +21,7 @@ pub struct Label<'r> {
 }
 
 /// One registration, as GitHub spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Runner<'r> {
     pub id: u64,
     pub os: &'r str,
@@ -30,7 +30,7 @@ pub struct Runner<'r> {
     pub labels: &'r [Label<'r>],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Page<'r> {
     /// Age according to the response's own date. `None` means unknown.
     pub age: Option<Duration>,
@@ -39,7 +39,7 @@ pub struct Page<'r> {
 }
 
 /// The outcome of one request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reply<'r> {
     /// Status 200 with a body that was decoded in full.
     Page(Page<'r>),
@@ -52,6 +52,43 @@ pub enum Reply<'r> {
     Malformed,
     Disconnected,
     TimedOut,
+}
+
+// A reply can hold private names and IDs, and its text is not ours to repeat.
+impl fmt::Debug for Label<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Label").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Runner<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runner").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Page<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Page")
+            .field("age", &self.age)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Reply<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Page(page) => page.fmt(f),
+            Self::Status { code, rate_limited } => f
+                .debug_struct("Status")
+                .field("code", code)
+                .field("rate_limited", rate_limited)
+                .finish(),
+            Self::Malformed => f.write_str("Malformed"),
+            Self::Disconnected => f.write_str("Disconnected"),
+            Self::TimedOut => f.write_str("TimedOut"),
+        }
+    }
 }
 
 /// Why a listing cannot support a local route.
@@ -112,7 +149,6 @@ pub(crate) struct Sighting {
 }
 
 /// A listing under construction. It keeps no text from a reply.
-#[derive(Debug)]
 pub(crate) struct Listing {
     repository: u64,
     total: Option<usize>,
@@ -174,12 +210,8 @@ impl Listing {
         Ok(false)
     }
 
-    pub fn is_fresh(&self, now: Duration) -> bool {
-        self.age(now) <= MAX_AGE
-    }
-
     fn age(&self, now: Duration) -> Duration {
-        self.oldest + now.saturating_sub(self.updated)
+        self.oldest.saturating_add(now.saturating_sub(self.updated))
     }
 
     fn see(&mut self, setup: &Setup<'_>, runner: &Runner<'_>) -> Result<(), Unreadable> {
@@ -193,12 +225,24 @@ impl Listing {
             let mut labels = runner.labels.iter();
             labels.any(|label| label.name.eq_ignore_ascii_case(name))
         };
+        let bindings = setup.bindings;
+        let named = |index: usize, purpose: &str| {
+            bindings[index].repository == self.repository
+                && bindings[index].purpose.eq_ignore_ascii_case(purpose)
+        };
         let mut claimed = false;
-        for (index, binding) in setup.bindings.iter().enumerate() {
-            // A registration whose target is unknown still occupies or reserves
-            // the machine, but it can never be chosen.
-            let matches = target.is_none_or(|target| target == setup.targets[index]);
-            if binding.repository != self.repository || !matches || !carries(binding.purpose) {
+        for (index, binding) in bindings.iter().enumerate() {
+            if binding.repository != self.repository || !carries(binding.purpose) {
+                continue;
+            }
+            // A registration that fits no binding with this purpose is unknown
+            // or mislabeled. It still occupies or reserves the machine, but it
+            // can never be chosen.
+            let target = target.filter(|target| {
+                (0..bindings.len())
+                    .any(|other| named(other, binding.purpose) && setup.targets[other] == *target)
+            });
+            if target.is_some_and(|target| target != setup.targets[index]) {
                 continue;
             }
             let sighting = &mut self.sightings[index];
