@@ -1,17 +1,5 @@
 {
   "permissions": {
-    "ask": [
-      "Bash(git push:*)",
-      "Bash(gh pr merge:*)",
-      "Bash(gh pr create:*)",
-      "Bash(gh pr ready:*)",
-      "Bash(gh pr edit:*)",
-      "PowerShell(git push *)",
-      "PowerShell(gh pr merge *)",
-      "PowerShell(gh pr create *)",
-      "PowerShell(gh pr ready *)",
-      "PowerShell(gh pr edit *)"
-    ],
     "deny": [
       "Bash(git push origin main:*)",
       "Bash(git push origin HEAD:main:*)",
