@@ -431,6 +431,8 @@ struct Live {
     close_at: Duration,
     /// Consecutive failures to remove the label.
     unclosed: u32,
+    /// Looks at the runner that go before the next try to remove the label.
+    looks: u32,
     /// The label could not be added. Kept until it is added once.
     unopened: bool,
     /// Consecutive calls without an answer.
@@ -621,7 +623,7 @@ impl Machine {
             },
             Stage::Opening | Stage::Closing if !live.matched => Action::Inspect,
             Stage::Opening => Action::Open,
-            Stage::Closing if !live.closed && live.close_at <= live.call_at => {
+            Stage::Closing if !live.closed && live.looks == 0 && live.close_at <= live.call_at => {
                 time = live.close_at;
                 Action::Close
             }
@@ -638,7 +640,10 @@ impl Machine {
     pub fn apply(&mut self, event: Event, now: Duration) {
         match event {
             Event::Listed(Err(error)) => self.miss(Action::List, error, now),
-            Event::Inspected(Err(error)) => self.miss(Action::Inspect, error, now),
+            Event::Inspected(Err(error)) => {
+                self.live.looks = self.live.looks.saturating_sub(1);
+                self.miss(Action::Inspect, error, now);
+            }
             Event::Opened(Err(error)) => self.not_opened(error, now),
             Event::Closed(Err(error)) => self.not_closed(error, now),
             Event::Removed(Err(error)) => {
@@ -807,13 +812,16 @@ impl Machine {
     }
 
     /// Try again later, and look at the runner meanwhile. An idle one can be
-    /// removed with its label.
+    /// removed with its label. If GitHub asks for a long wait, every call is due
+    /// at the same time. The first look leads to a removal, and after the second
+    /// one it is the label's turn again, whatever the removal did.
     fn not_closed(&mut self, error: LabelError, now: Duration) {
         let asked = match error {
             LabelError::Refused => Duration::ZERO,
             LabelError::Unavailable(error) => error.retry_after.unwrap_or_default(),
         };
         self.live.unclosed = self.live.unclosed.saturating_add(1);
+        self.live.looks = 2;
         self.live.close_at = now + retry_delay(self.live.unclosed).max(asked);
         self.live.call_at = self.live.call_at.max(now + asked);
         self.live.removable = false;
@@ -959,6 +967,7 @@ impl Machine {
         }
         self.live.matched = true;
         self.live.contested = false;
+        self.live.looks = self.live.looks.saturating_sub(1);
         if blocked {
             return;
         }
@@ -1020,7 +1029,7 @@ impl Machine {
             return;
         };
         work.stage = stage;
-        let call_at = now.max(if self.live.missed > 0 {
+        let call_at = now.max(if self.live.missed > 0 || self.live.unclosed > 0 {
             self.live.call_at
         } else {
             now

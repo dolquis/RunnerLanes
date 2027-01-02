@@ -1152,6 +1152,11 @@ fn a_label_that_cannot_be_added_ends_the_attempt() {
     assert_eq!(rig.world.with(|w| w.saved.failures), 0);
 }
 
+fn github_calls(rig: &Rig) -> usize {
+    let names = ["repository", "list", "inspect", "open", "close", "remove"];
+    names.iter().map(|name| rig.world.count(name)).sum()
+}
+
 #[test]
 fn a_label_that_cannot_be_removed_does_not_hold_the_slot() {
     type Change = fn(&mut Facts);
@@ -1190,6 +1195,103 @@ fn a_label_that_cannot_be_removed_does_not_hold_the_slot() {
         rig.world.finish();
         rig.until_state(State::Paused);
         assert_eq!(reason(&mut rig), None);
+    }
+}
+
+#[test]
+fn a_long_wait_for_the_label_does_not_hold_an_idle_runner() {
+    let stuck = |test: &str| {
+        let mut rig = resumed(test);
+        rig.until_state(State::Accepting);
+        rig.world.with(|w| {
+            w.failing = "close";
+            w.retry_after = Some(secs(900));
+        });
+        rig
+    };
+    // Nothing is sent before the time that GitHub asked for.
+    let quiet = |rig: &mut Rig| {
+        let closed = rig.world.count("close");
+        rig.until("refused", |rig| rig.world.count("close") > closed);
+        let (calls, start) = (github_calls(rig), now(rig));
+        while now(rig) < start + 900 {
+            assert_eq!(github_calls(rig), calls);
+            rig.turn();
+        }
+    };
+    let mut rig = stuck("long-pause");
+    // The worker takes a while to exit after the removal.
+    rig.world.with(|w| w.exit_time = secs(30));
+    rig.command(Command::Pause);
+    let start = now(&rig);
+    quiet(&mut rig);
+    rig.until_state(State::Paused);
+    assert!(rig.world.is_empty(0));
+    assert!(now(&rig) < start + 1000);
+
+    let mut rig = stuck("long-switch");
+    rig.command(Command::Switch(guest()));
+    quiet(&mut rig);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.world.with(|w| w.saved.profile.clone()), guest());
+
+    // A busy runner stays, and both the runner and the label are tried again.
+    let mut rig = stuck("long-busy");
+    rig.world.with(|w| w.queued = 1);
+    rig.until_state(State::Busy);
+    rig.command(Command::Pause);
+    for _ in 0..3 {
+        quiet(&mut rig);
+        let looked = rig.world.count("inspect");
+        rig.until("looked", |rig| rig.world.count("inspect") > looked);
+        assert_eq!(rig.state(), State::Draining);
+    }
+    assert_eq!(rig.world.count("remove"), 0);
+    // The job ends while GitHub wants no call.
+    let closed = rig.world.count("close");
+    rig.until("refused", |rig| rig.world.count("close") > closed);
+    let (calls, start) = (github_calls(&rig), now(&rig));
+    rig.world.finish();
+    while now(&rig) < start + 900 {
+        assert_eq!(github_calls(&rig), calls);
+        rig.turn();
+    }
+    rig.until_state(State::Paused);
+    assert_eq!(rig.world.with(|w| w.served), 1);
+}
+
+#[test]
+fn a_failing_removal_and_a_failing_label_take_turns() {
+    type Change = fn(&mut Facts);
+    let cases: [Change; 3] = [
+        // The removal fails, and GitHub asks for a long wait.
+        |w| (w.failing, w.refused) = ("remove", "close"),
+        // The removal is accepted and has no effect.
+        |w| (w.failing, w.delay_removal) = ("close", true),
+        // The runner cannot be seen.
+        |w| (w.failing, w.refused) = ("inspect", "close"),
+    ];
+    for (case, change) in cases.into_iter().enumerate() {
+        let mut rig = resumed("turns");
+        rig.until_state(State::Accepting);
+        rig.world.with(change);
+        rig.world.with(|w| w.retry_after = Some(secs(900)));
+        rig.command(Command::Pause);
+        let start = now(&rig);
+        while now(&rig) < start + 9000 {
+            rig.turn();
+        }
+        let count = |name| rig.world.count(name);
+        assert!(count("close") >= 4, "{case}");
+        assert!(case == 2 || count("remove") >= 4, "{case}");
+        // No call repeats without a wait.
+        assert!(github_calls(&rig) < 100, "{case}");
+        rig.world.with(|w| {
+            (w.failing, w.refused) = ("", "");
+            w.delay_removal = false;
+        });
+        rig.until_state(State::Paused);
+        assert!(rig.world.is_empty(0), "{case}");
     }
 }
 
