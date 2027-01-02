@@ -423,10 +423,15 @@ pub struct Status {
 struct Live {
     /// Start of the current stage.
     since: Duration,
-    /// Next time to look at the worker, to call GitHub and to register.
+    /// Next time to look at the worker, to delete its work area, to call GitHub
+    /// and to register.
     probe_at: Duration,
+    clean_at: Duration,
     call_at: Duration,
     ready_at: Duration,
+    /// GitHub asked for no call before this time. It outlives every change of
+    /// the stage and delays nothing that is done on this machine.
+    asked: Duration,
     /// Next time to remove the label. Its failures must not delay other calls.
     close_at: Duration,
     /// Consecutive failures to remove the label.
@@ -459,6 +464,18 @@ struct Live {
     /// GitHub did not find the registration at this time.
     absent_since: Option<Duration>,
     notice: Option<Reason>,
+}
+
+impl Live {
+    /// Nothing is known, apart from the wait that GitHub asked for.
+    fn after(asked: Duration) -> Self {
+        Self {
+            asked,
+            call_at: asked,
+            close_at: asked,
+            ..Self::default()
+        }
+    }
 }
 
 pub struct Machine {
@@ -522,7 +539,7 @@ impl Machine {
         self.live = Live {
             since: now,
             contested,
-            ..Live::default()
+            ..Live::after(self.live.asked)
         };
         self.promote();
     }
@@ -613,10 +630,16 @@ impl Machine {
             Stage::Registering => return at(live.call_at, now, Action::Register),
             Stage::HandedOver if live.undelivered => return Step::Act(Action::HandOver),
             Stage::Retiring if !live.gone => return at(live.probe_at, now, Action::Probe),
+            Stage::Retiring if work.claim == Claim::None => {
+                time = live.clean_at;
+                if work.worker.is_none() {
+                    Action::Release
+                } else {
+                    Action::Clean
+                }
+            }
             Stage::Retiring => match work.claim {
-                Claim::None if work.worker.is_none() => Action::Release,
-                Claim::None => Action::Clean,
-                Claim::Unconfirmed => Action::List,
+                Claim::None | Claim::Unconfirmed => Action::List,
                 Claim::Runner(_) if live.absent_since.is_some() => Action::List,
                 Claim::Runner(_) if live.removable => Action::Remove,
                 Claim::Runner(_) => Action::Inspect,
@@ -696,7 +719,7 @@ impl Machine {
             Event::Cleaned(Ok(())) | Event::Released => self.release(now),
             Event::Cleaned(Err(CleanFailed)) => {
                 self.live.notice = Some(Reason::CleanupFailed);
-                self.live.call_at = now + limits::LONGEST_RETRY;
+                self.live.clean_at = now + limits::LONGEST_RETRY;
             }
         }
     }
@@ -795,19 +818,13 @@ impl Machine {
         let end = self.live.since + limits::OPENING;
         if let LabelError::Unavailable(error) = error {
             self.miss(Action::Open, error, now);
-            let asked = error.retry_after.unwrap_or_default();
             if now < end {
-                let next = self.live.call_at.min(end);
-                self.live.call_at = next.max(now + asked);
+                self.live.call_at = self.live.call_at.min(end).max(self.live.asked);
                 return;
             }
             self.live.missed = 0;
-            self.live.call_at = now + asked;
         }
-        let call_at = self.live.call_at;
         self.enter(Stage::Closing, now);
-        self.live.call_at = call_at;
-        self.live.close_at = call_at;
         self.live.unopened = true;
     }
 
@@ -816,14 +833,13 @@ impl Machine {
     /// at the same time. The first look leads to a removal, and after the second
     /// one it is the label's turn again, whatever the removal did.
     fn not_closed(&mut self, error: LabelError, now: Duration) {
-        let asked = match error {
-            LabelError::Refused => Duration::ZERO,
-            LabelError::Unavailable(error) => error.retry_after.unwrap_or_default(),
-        };
+        if let LabelError::Unavailable(error) = error {
+            self.wait(error.retry_after, now);
+        }
         self.live.unclosed = self.live.unclosed.saturating_add(1);
         self.live.looks = 2;
-        self.live.close_at = now + retry_delay(self.live.unclosed).max(asked);
-        self.live.call_at = self.live.call_at.max(now + asked);
+        self.live.close_at = (now + retry_delay(self.live.unclosed)).max(self.live.asked);
+        self.live.call_at = self.live.call_at.max(self.live.asked);
         self.live.removable = false;
     }
 
@@ -895,7 +911,7 @@ impl Machine {
             Err(RegisterError::NameTaken) => work.claim = Claim::None,
             Err(RegisterError::NotCreated { retry_after }) => {
                 work.claim = Claim::None;
-                self.live.ready_at = now + retry_after.unwrap_or_default();
+                self.wait(retry_after, now);
             }
         }
         self.enter(Stage::Retiring, now);
@@ -1016,7 +1032,7 @@ impl Machine {
             since: now,
             ready_at: self.live.ready_at.max(wait),
             unopened: self.live.unopened,
-            ..Live::default()
+            ..Live::after(self.live.asked)
         };
         self.promote();
         if self.record.failures >= limits::MAX_FAILURES {
@@ -1029,10 +1045,10 @@ impl Machine {
             return;
         };
         work.stage = stage;
-        let call_at = now.max(if self.live.missed > 0 || self.live.unclosed > 0 {
+        let call_at = now.max(if self.live.missed > 0 {
             self.live.call_at
         } else {
-            now
+            self.live.asked
         });
         self.live = Live {
             since: now,
@@ -1048,6 +1064,7 @@ impl Machine {
             confirmed: self.live.confirmed,
             busy: self.live.busy,
             closed: self.live.closed,
+            asked: self.live.asked,
             ..Live::default()
         };
     }
@@ -1062,7 +1079,7 @@ impl Machine {
         self.live = Live {
             since: now,
             closed: self.live.closed,
-            ..Live::default()
+            ..Live::after(self.live.asked)
         };
     }
 
@@ -1083,9 +1100,15 @@ impl Machine {
     fn miss(&mut self, action: Action, error: Unavailable, now: Duration) {
         self.live.missing = Some(action);
         self.live.missed = self.live.missed.saturating_add(1);
-        let wait = retry_delay(self.live.missed).max(error.retry_after.unwrap_or_default());
-        self.live.call_at = now + wait;
+        self.wait(error.retry_after, now);
+        self.live.call_at = (now + retry_delay(self.live.missed)).max(self.live.asked);
         self.live.close_at = self.live.close_at.max(self.live.call_at);
+    }
+
+    /// Keep the wait that GitHub asked for. Any length is possible. An earlier
+    /// one is over, because GitHub was called again.
+    fn wait(&mut self, retry_after: Option<Duration>, now: Duration) {
+        self.live.asked = now.saturating_add(retry_after.unwrap_or_default());
     }
 
     fn work_mut(&mut self) -> Option<&mut Work> {
