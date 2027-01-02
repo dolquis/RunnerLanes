@@ -22,7 +22,7 @@ cargo test --locked --offline --workspace --all-targets
 | Windows x64 | `tower-windows` | `Assigned`。Windows側で1枠を使用 |
 | Linux x64 | `hosted-linux` | `SlotTaken`。同じPCのWSL2はWindowsと処理枠を共有 |
 
-[サンプル](crates/planner/examples/one_pr.rs)の`MACHINES`からminiを外すと、1台減ったときの挙動を確認できます。検査ごとの許可候補、Hostedの代替先、優先度は、版の付いた定義にまとめます。定義に誤りがあれば、配分の前にエラーを返します。割り当て済みの検査も移し替えて、手元のPCに載る件数を必ず最大にします。枠が足りないときは優先度の高い検査から載せ、同じ優先度なら入力順です。どの検査にも配分先と[理由](docs/architecture.md#checks-with-a-policy)を返します。実行時間の予測や予約は今後の開発項目です。
+[サンプル](crates/planner/examples/one_pr.rs)の`MACHINES`からminiを外すと、1台減ったときの挙動を確認できます。変えたままでは元の例を確かめるテストが失敗するので、試した後は元に戻してください。検査ごとの許可候補、Hostedの代替先、優先度は、版の付いた定義にまとめます。定義に誤りがあれば、配分の前にエラーを返します。割り当て済みの検査も移し替えて、手元のPCに載る件数を必ず最大にします。枠が足りないときは優先度の高い検査から載せ、同じ優先度なら入力順です。どの検査にも配分先と[理由](docs/architecture.md#checks-with-a-policy)を返します。実行時間の予測や予約は今後の開発項目です。
 
 [合成データを使ったテスト](tools/dependencies/tests/simulation.rs)で、API の障害と同じ物理機を取り合う状況を再現できます。[並列開発の手順](docs/parallel-development.md)では複数の作業ツリーでビルドを試せます。
 

@@ -405,11 +405,13 @@ fn the_example_uses_three_machines_and_one_hosted_fallback() {
 
 #[test]
 fn stopping_any_example_machine_still_answers_every_check() {
-    for (stopped, local) in [(0, 2), (1, 2), (2, 2)] {
+    // Each machine that is still running takes one check.
+    let running = one_pr::MACHINES.len() - 1;
+    for stopped in 0..one_pr::MACHINES.len() {
         let mut machines = one_pr::MACHINES.to_vec();
         machines[stopped].accepting = &[];
         let decisions = check_decisions(one_pr::POLICY, &machines);
         let assigned = decisions.iter().filter(|d| d.reason == Reason::Assigned);
-        assert_eq!(assigned.count(), local, "{decisions:?}");
+        assert_eq!(assigned.count(), running, "{decisions:?}");
     }
 }

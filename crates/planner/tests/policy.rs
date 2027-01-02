@@ -67,7 +67,7 @@ const fn environment(
     }
 }
 
-// Each negative case changes one field of the valid policy.
+// Each negative case breaks one rule of the valid policy.
 fn error_after(change: impl FnOnce(&mut Check<'static>)) -> Option<PolicyError> {
     let mut checks = CHECKS;
     change(&mut checks[2]);

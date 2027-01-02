@@ -368,6 +368,9 @@ mod tests {
             let routes = run(&[WINDOWS, LINUX], Snapshot::Trusted(machines));
             assert_eq!(routes, expected, "{machines:?}");
         }
+        // The conflict counts even if no check in the batch allows the candidate.
+        let routes = run(&[WINDOWS], Snapshot::Trusted(&cases[2]));
+        assert_eq!(routes, expected[..1]);
     }
 
     #[test]
