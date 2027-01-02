@@ -19,8 +19,8 @@ try (
       ["local_wait_seconds"]))
   | need("version"; .version == 1)
   | [
-      (if has("local_wait_seconds") then .local_wait_seconds else 40 end
-        | need("local_wait_seconds"; is_whole) | "wait \(.)"),
+      (if has("local_wait_seconds") then .local_wait_seconds
+        | need("local_wait_seconds"; is_whole) | "wait \(.)" else empty end),
       (entries("repositories") | row(["id", "trust_domain"]; [];
         (.id | is_whole) and (.trust_domain | is_word);
         "repository \(.id) \(.trust_domain)")),

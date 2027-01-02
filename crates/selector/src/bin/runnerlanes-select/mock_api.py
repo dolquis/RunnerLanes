@@ -92,6 +92,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
             pass
 
+    def lookup_age(self, name):
+        # A date in the future means that the client's clock is slow.
+        return {f"old_{name}": 600, f"slow_clock_{name}": -30}.get(scenario, 0)
+
     def run(self):
         if scenario == "slow_end":
             time.sleep(1.7)
@@ -106,20 +110,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "head_repository": {"id": 9 if scenario == "other_head" else 7},
                 "actor": {"type": "User"},
                 "triggering_actor": {"type": kind},
-            }
+            },
+            age=self.lookup_age("run"),
         )
 
     def repository(self):
         public = scenario == "now_public"
-        # A date in the future means that the client's clock is slow.
-        age = -30 if scenario == "slow_clock" else 0
         self.send(
             {
                 "id": 8 if scenario == "reused_name" else 7,
                 "private": not public,
                 "visibility": "public" if public else "private",
             },
-            age=age,
+            age=self.lookup_age("repository"),
         )
 
     def runners(self, page):

@@ -12,7 +12,7 @@ fallback hosted-windows windows-x64 ,
 fallback hosted-linux linux-x64 ,gpu,docker
 check windows windows-x64 , ,pc-windows hosted-windows 5
 check linux linux-x64 ,docker , hosted-linux 0
-runs_on pc-windows ,Self-Hosted,PC-win,open,extra
+runs_on pc-windows ,Self-Hosted,PC-win,open
 runs_on hosted-windows ,windows-2025
 runs_on hosted-linux ,ubuntu-24.04
 end
@@ -27,19 +27,26 @@ fn a_configuration_must_agree_with_itself() {
     assert_eq!(open(CONFIG), Ok(()));
     for (from, to, place) in [
         // The labels of a route must lead to the runner that was chosen.
+        (",Self-Hosted,PC-win,open", ",PC-win,open", "runs_on[0]"),
         (
-            ",Self-Hosted,PC-win,open,extra",
-            ",PC-win,open",
-            "runs_on[0]",
-        ),
-        (
-            ",Self-Hosted,PC-win,open,extra",
+            ",Self-Hosted,PC-win,open",
             ",self-hosted,open",
             "runs_on[0]",
         ),
         (
-            ",Self-Hosted,PC-win,open,extra",
+            ",Self-Hosted,PC-win,open",
             ",self-hosted,PC-win",
+            "runs_on[0]",
+        ),
+        // Nothing checks whether the runner has any other label.
+        (
+            ",Self-Hosted,PC-win,open",
+            ",Self-Hosted,PC-win,open,gpu",
+            "runs_on[0]",
+        ),
+        (
+            ",Self-Hosted,PC-win,open",
+            ",Self-Hosted,PC-win,open,open",
             "runs_on[0]",
         ),
         // A hosted route must not.
@@ -48,11 +55,10 @@ fn a_configuration_must_agree_with_itself() {
         (",windows-2025", ",OPEN", "runs_on[1]"),
         // A local runner also takes jobs that ask for its other labels only.
         (",windows-2025", ",windows,X64", "runs_on[1]"),
-        (",windows-2025", ",Extra", "runs_on[1]"),
         ("runs_on hosted-linux ,ubuntu-24.04\n", "", "runs_on"),
         // This name would pass as a fallback and still serve the candidate.
         (
-            "runs_on pc-windows ,Self-Hosted,PC-win,open,extra",
+            "runs_on pc-windows ,Self-Hosted,PC-win,open",
             "runs_on PC-windows ,windows-2025",
             "runs_on[0]",
         ),
@@ -61,6 +67,25 @@ fn a_configuration_must_agree_with_itself() {
             "candidate pc-linux linux-x64 , 7 pc PC-win open\nfallback hosted-windows",
             "candidates[1].purpose",
         ),
+        // These two would ask for the same set of labels.
+        (
+            "fallback hosted-windows",
+            "candidate pc-linux linux-x64 , 7 pc open PC-win\nfallback hosted-windows",
+            "candidates[1].purpose",
+        ),
+        (
+            "fallback hosted-windows",
+            "candidate pc-linux linux-x64 , 7 pc guest PC-win\nfallback hosted-windows",
+            "candidates[1].purpose",
+        ),
+        (
+            "fallback hosted-windows",
+            "candidate pc-linux linux-x64 , 7 pc open shut\nfallback hosted-windows",
+            "candidates[1].purpose",
+        ),
+        // Positions count from the entry itself, whichever word is wrong.
+        (" 7 pc ", " x pc ", "candidates[0]"),
+        ("repository 7", "repository x", "repositories[0]"),
         ("runs_on hosted-linux", "runs_on other", "runs_on[2]"),
         (
             "runs_on hosted-linux",
@@ -105,6 +130,53 @@ fn a_configuration_must_agree_with_itself() {
         // Problems with a position in the library's own lists keep its name.
         assert_eq!(open(&text), Err(place.to_owned()), "{to}");
     }
+}
+
+#[test]
+fn repositories_may_use_the_same_labels() {
+    let second = "repository 8 domain-b
+candidate other-windows windows-x64 , 8 box pc-win open
+runs_on other-windows ,self-hosted,pc-win,open
+end";
+    assert_eq!(open(&CONFIG.replace("end", second)), Ok(()));
+}
+
+#[test]
+fn the_library_sets_the_default_wait() {
+    let wait = |text: &str| Config::parse(text).map(|config| config.local_wait);
+    let default = CONFIG.replace("wait 40\n", "");
+    assert_eq!(wait(&default), Ok(runnerlanes_selector::DEFAULT_LOCAL_WAIT));
+    assert_eq!(
+        wait(&CONFIG.replace("wait 40", "wait 12")),
+        Ok(Duration::from_secs(12))
+    );
+}
+
+#[test]
+fn every_check_gets_one_entry() {
+    use runnerlanes_planner::Reason as Planner;
+    let choice = |check, route, reason| Choice {
+        check,
+        route,
+        reason: Reason::Placement(reason),
+    };
+    let choices = [
+        choice("windows", CheckRoute::Local("pc"), Planner::Assigned),
+        choice("linux", CheckRoute::Hosted("cloud"), Planner::SlotTaken),
+    ];
+    let json = r#"{"windows":{"kind":"local","id":"pc","reason":"assigned"},"linux":{"kind":"hosted","id":"cloud","reason":"slot_taken"}}"#;
+    let table = "| Check | Route | Reason |
+| --- | --- | --- |
+| windows | local: pc | assigned |
+| linux | hosted: cloud | slot_taken |
+";
+    assert_eq!(
+        routes(&choices),
+        Outcome::Routes {
+            json: json.to_owned(),
+            table: table.to_owned()
+        }
+    );
 }
 
 #[test]
@@ -205,7 +277,6 @@ fn facts_survive_the_way_to_the_next_step() {
     let known = Facts::from_event("pull_request", "7 private 7 User\n").unwrap();
     let complete = Facts {
         actor: Some("User".to_owned()),
-        clock: true,
         ..known.clone()
     };
     let started = Duration::from_millis(1_234);
@@ -261,6 +332,7 @@ mod linux {
         server: Server,
         variables: HashMap<&'static str, String>,
         redirect: String,
+        jq: &'static str,
     }
 
     struct Seen {
@@ -307,6 +379,7 @@ mod linux {
                 ("GITHUB_EVENT_NAME", "pull_request".to_owned()),
                 ("GITHUB_EVENT_PATH", path("event.json")),
                 ("GITHUB_REPOSITORY", "synthetic/private".to_owned()),
+                ("GITHUB_REPOSITORY_ID", "7".to_owned()),
                 ("GITHUB_RUN_ID", "11".to_owned()),
                 ("GITHUB_RUN_ATTEMPT", "1".to_owned()),
                 ("GITHUB_TOKEN", job),
@@ -319,6 +392,7 @@ mod linux {
                 server: Server { process, directory },
                 variables,
                 redirect,
+                jq: "/usr/bin/jq",
             }
         }
 
@@ -332,6 +406,29 @@ mod linux {
             self
         }
 
+        /// Make `jq` hang when it runs a program that contains `text`.
+        fn slow_jq(mut self, text: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.server.directory.join("jq");
+            let script = format!(
+                "#!/bin/sh\ncase \"$3\" in *'{text}'*) exec /bin/sleep 20;; esac\n\
+                 exec /usr/bin/jq \"$@\"\n"
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            self.jq = Box::leak(path.to_str().unwrap().to_owned().into_boxed_str());
+            self
+        }
+
+        fn output(&self) -> String {
+            fs::read_to_string(self.server.directory.join("output")).unwrap_or_default()
+        }
+
+        fn requests(&self) -> usize {
+            let text = fs::read_to_string(self.server.directory.join("requests"));
+            text.unwrap_or_default().lines().count()
+        }
+
         fn step(&self, step: Step) -> io::Result<()> {
             let variable = |name: &str| {
                 // Only the second step is given the inventory token.
@@ -343,7 +440,7 @@ mod linux {
                 clock: &uptime,
                 tools: Tools {
                     curl: "/usr/bin/curl",
-                    jq: "/usr/bin/jq",
+                    jq: self.jq,
                     redirect: self.redirect.clone(),
                 },
             };
@@ -438,7 +535,6 @@ mod linux {
             ("exhausted", "rate_limited"),
             ("broken", "unavailable"),
             ("old", "stale"),
-            ("slow_clock", "stale"),
         ] {
             let seen = Batch::new(scenario).run();
             assert_eq!(seen.result, hosted(reason), "{scenario}");
@@ -496,6 +592,11 @@ mod linux {
             (Batch::new("other_head"), "foreign_head", 2),
             (Batch::new("other_attempt"), "unknown_actor", 2),
             (Batch::new("lookup_denied"), "access_denied", 2),
+            // An old answer proves nothing, and neither does a slow clock.
+            (Batch::new("old_run"), "stale", 2),
+            (Batch::new("old_repository"), "stale", 2),
+            (Batch::new("slow_clock_run"), "stale", 2),
+            (Batch::new("slow_clock_repository"), "stale", 2),
             (
                 Batch::new("one").with("GITHUB_TOKEN", ""),
                 "access_denied",
@@ -510,6 +611,113 @@ mod linux {
         }
         let batch = Batch::new("bot_rerun").with("MODE", "local_only");
         assert_eq!(batch.run().result, Err("automation".to_owned()));
+    }
+
+    #[test]
+    #[ignore = "needs curl, jq, openssl and python3"]
+    fn the_listing_step_evaluates_the_request_again() {
+        let admitted = Facts {
+            event: "pull_request".to_owned(),
+            repository: Some(7),
+            ..Facts::default()
+        }
+        .at_best();
+        let refused = Facts {
+            visibility: Some("public".to_owned()),
+            ..admitted.clone()
+        };
+        for (facts, reason, requests) in [(refused, "not_private", 0), (admitted, "assigned", 1)] {
+            let batch = Batch::new("one");
+            let state = facts.save(uptime().unwrap());
+            fs::write(batch.server.directory.join("runnerlanes-facts"), state).unwrap();
+            batch.step(Step::List).unwrap();
+            assert!(batch.output().contains(&format!(r#""reason":"{reason}""#)));
+            assert_eq!(batch.requests(), requests);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs curl, jq, openssl and python3"]
+    fn a_start_in_the_future_gives_no_result() {
+        for mode in ["auto", "local_only"] {
+            let batch = Batch::new("one").with("MODE", mode);
+            let facts = Facts::from_event("pull_request", "7 private 7 User").unwrap();
+            let state = facts.at_best().save(uptime().unwrap() * 2);
+            fs::write(batch.server.directory.join("runnerlanes-facts"), state).unwrap();
+            assert!(batch.step(Step::List).is_err());
+            assert_eq!((batch.output(), batch.requests()), (String::new(), 0));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs curl, jq, openssl and python3"]
+    fn reading_local_data_counts_toward_the_budget() {
+        // The event program names the author, the configuration program `runs_on`.
+        // A busy machine may need a moment to stop `jq`.
+        let limit = AUTO_BUDGET + Duration::from_secs(1);
+        let seen = Batch::new("one").slow_jq(".pull_request.user").run();
+        assert_eq!(seen.result, hosted("timed_out"));
+        assert!(seen.requests.is_empty() && seen.took < limit);
+
+        let batch = Batch::new("one").slow_jq("runs_on");
+        let started = Instant::now();
+        assert!(batch.step(Step::Admit).is_err());
+        assert!(batch.output().is_empty() && started.elapsed() < limit);
+    }
+
+    #[test]
+    #[ignore = "needs curl, jq, openssl and python3"]
+    fn optional_fields_reach_the_selection() {
+        let config = CONFIG.replace('\n', " ");
+        let run = |changes: &[(&str, &str)]| {
+            let mut text = config.clone();
+            for (from, to) in changes {
+                assert!(text.contains(from), "{from}");
+                text = text.replacen(from, to, 1);
+            }
+            Batch::new("one").with("CONFIG", &text).run().result
+        };
+        // Only the library knows the default.
+        let batch = Batch::new("one").with("CONFIG", &config);
+        let host_jq = Tools {
+            curl: "/usr/bin/curl",
+            jq: batch.jq,
+            redirect: String::new(),
+        };
+        let lines = host_jq.decode(api::CONFIG, config.as_bytes(), Duration::from_secs(10));
+        assert!(!lines.unwrap().unwrap().contains("wait"));
+
+        let invalid = Err("invalid_config".to_owned());
+        let wait = |value: &str| run(&[("{", &format!("{{\"local_wait_seconds\":{value},"))]);
+        assert_eq!(wait("4"), local());
+        assert_eq!(wait("60"), local());
+        for value in ["3", "61", "4.5", "null", "\"40\""] {
+            assert_eq!(wait(value), invalid, "{value}");
+        }
+
+        let check = (r#""priority":1"#, r#""capabilities":["gpu","cuda"]"#);
+        let fallback = (
+            r#""id":"hosted-windows","#,
+            r#""id":"hosted-windows","capabilities":["cuda","gpu"],"#,
+        );
+        let candidate = |list: &'static str| (r#""machine":"pc""#, list);
+        assert_eq!(run(&[check]), invalid);
+        assert_eq!(
+            run(&[
+                check,
+                fallback,
+                candidate(r#""machine":"pc","capabilities":["gpu"]"#)
+            ]),
+            hosted("no_candidate")
+        );
+        assert_eq!(
+            run(&[
+                check,
+                fallback,
+                candidate(r#""machine":"pc","capabilities":["gpu","cuda"]"#)
+            ]),
+            local()
+        );
     }
 
     #[test]

@@ -48,7 +48,7 @@ An unknown mode or an invalid configuration fails in every mode. The caller must
 
 ### Time limits
 
-Automatic mode ends within four seconds. They begin with the trust request and include its lookup. Starting the hosted runner, the checkout and the build come before them and are not included. A page request gets at most two seconds. A failed request is not repeated, because GitHub asks clients to wait [far longer than this budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) after a rate limit. The library lists again only if a runner has no registration at all and its return would add a local check. It does so at most twice, one second apart, and only if at least half a second would remain for the request. It does not wait for a runner that would only help a check with a higher priority. If a repeat fails, the whole batch goes to hosted. The same happens if the wait overruns and leaves less than half a second for the repeat. The listing before it may already be wrong.
+Automatic mode ends within four seconds. They begin with the trust request and include its lookup. Starting the hosted runner, the checkout and the build come before them and are not included. Reading the event and the configuration counts too. If the program cannot finish reading the configuration in time, it knows no fallback and stops without a result. [The caller then uses the fallbacks](#call-the-workflow). Any later timeout sends every check to hosted. A page request gets at most two seconds. A failed request is not repeated, because GitHub asks clients to wait [far longer than this budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) after a rate limit. The library lists again only if a runner has no registration at all and its return would add a local check. It does so at most twice, one second apart, and only if at least half a second would remain for the request. It does not wait for a runner that would only help a check with a higher priority. If a repeat fails, the whole batch goes to hosted. The same happens if the wait overruns and leaves less than half a second for the repeat. The listing before it may already be wrong.
 
 Local-only mode lists every five seconds up to a limit in the trusted configuration. The default is 40 seconds and the maximum is 60. It stops early if less than half a second would remain for the next request. An unreadable listing fails at once.
 
@@ -68,7 +68,8 @@ The search tries every combination of environments. It accepts at most 4096, whi
 | `queued` | Local-only mode placed the check behind other work. Starting can take long without any fault |
 | `not_private`, `foreign_head`, `automation` and the other [guard codes](../crates/guard/src/trust.rs) | The request may not use local machines |
 | `access_denied`, `rate_limited`, `unavailable`, `timed_out` | The listing, or the lookup before it, could not be fetched. `access_denied` also covers a missing or expired token |
-| `incomplete`, `malformed`, `stale` | The listing arrived but proves nothing |
+| `malformed`, `stale` | The listing, or the lookup before it, arrived but proves nothing. Both must be at most five seconds old |
+| `incomplete` | The listing arrived, but runners are missing or repeated, the totals disagree, or there are more than 300 runners |
 
 Local-only mode can also fail with `unplaceable`, `local_unavailable` or `too_many_combinations`. `unplaceable` means that the checks would not fit even if every machine were idle. This includes a check whose candidates all have the wrong system or capabilities or belong to another repository. `local_unavailable` means that the wait ended. Every mode can fail with `unknown_mode` or `invalid_config`. For the latter, the job log names the position of the first problem.
 
@@ -79,6 +80,7 @@ Do this once in every private repository that uses the workflow. The names are e
 1. Create a [fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) for this repository only. Give it `Administration` at read level, no other optional permission, and an expiry date. Save it as the repository secret `RUNNERLANES_INVENTORY_TOKEN`.
 2. Write the configuration as JSON. Save it on one line as the repository variable `RUNNERLANES_CONFIG`. `jq -c . config.json` prints that line.
 3. Save `auto` as the repository variable `RUNNERLANES_MODE`.
+4. Never give a local runner the label of a hosted one, such as `ubuntu-24.04`. GitHub could then send it the `select` job or a fallback. The `select` job stops in its first step if it is not on a GitHub-hosted runner, but by then the job has already reached the local machine. Your own fallback jobs have no such check.
 
 A variable stays outside pull requests, but GitHub keeps no history or review of its changes. Repositories that share machines each need their own copy, so update all of them together.
 
@@ -119,9 +121,9 @@ This configuration has one machine, one check and one fallback.
 
 - `target` is `windows-x64`, `macos-arm64`, `linux-x64` or `linux-arm64`.
 - `repositories` lists what the guard allows. `trust_domain` is a lowercase name.
-- Candidates, fallbacks and checks can have `capabilities`, a list of names. `priority` is 0 to 255 and defaults to 0. `local_wait_seconds` at the top level changes the wait of local-only mode.
-- `runs_on` needs one entry for each candidate and fallback, under the same ID. A candidate's entry must contain `self-hosted` and both of its labels, so that the job reaches the runner that was chosen. A fallback's entry must contain no label of a local runner, including the default ones such as `linux` or `X64`. GitHub also gives a job to a local runner if the job does not ask for `self-hosted`.
-- Two candidates of one repository need different `purpose` labels, even if their targets differ.
+- Candidates, fallbacks and checks can have `capabilities`, a list of names. `priority` is 0 to 255 and defaults to 0. `local_wait_seconds` at the top level changes the wait of local-only mode. It is a whole number from 4 to 60.
+- `runs_on` needs one entry for each candidate and fallback, under the same ID. A candidate's entry must hold exactly three labels in any order: `self-hosted` and its `purpose` and `acceptance` labels. The selector does not check any other label, and a job that asks for a missing one waits without a runner. To separate runners with a special capability, such as a GPU, give them their own `purpose` label. A fallback's entry must contain no label of a local runner, including the default ones such as `linux` or `X64`. GitHub also gives a job to a local runner if the job does not ask for `self-hosted`.
+- Two candidates of one repository need different `purpose` labels, even if their targets differ. A `purpose` label must also differ from every `acceptance` label in that repository. Candidates can share an `acceptance` label, and different repositories can use the same labels.
 - Candidate and fallback IDs must differ even if case is ignored, because GitHub ignores it when it looks up a name. Unknown fields are refused.
 
 ## Call the workflow
@@ -167,6 +169,8 @@ jobs:
 
 Make `required` the required check. GitHub can treat a [skipped job as no obstacle to merging](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks), so the other jobs cannot take that role.
 
+Add one job for each check in the configuration, and add it to `needs` and the script of `required`. The example does not compare the two lists. If the configuration has a check without a job, `routes` names it, but nothing runs it and `required` still passes.
+
 | Outputs of `select` | Meaning | What the caller does |
 | --- | --- | --- |
 | `routes` | Each check has a route, such as `{"linux":{"kind":"hosted","id":"hosted-linux","reason":"slot_taken"}}` | Run each check on the entry of `runs_on` for its `id` |
@@ -194,8 +198,9 @@ The `select` job succeeds even if it reports a `failure`, because GitHub does no
 - GitHub decides which job a runner takes first. If one runner has an `assigned` and a `queued` check, either can start first, whatever their priorities are.
 - GitHub changes the listing while its pages are read. If one runner leaves and another appears in between, the totals agree but a runner can be missing from the pages. A busy one could then be overlooked. This needs more than 100 registrations.
 - The listing covers one repository. Work that the same machine does for another repository stays invisible unless the host service removes the acceptance label.
-- For `pull_request` events, the workflow definition comes from the pull request. Anyone who can push to the repository can change the pinned SHA or the policy. People with that access are [trusted by design](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository). A bot with push access is not, but it could write a workflow that skips the guard. Pinning does not prevent this, so do not give bots that access where the credential is available.
-- The age of a response depends on the runner's clock. If that clock is slow by as much as a response is old, the response looks new. The lookup before the listing exposes a clock that is more than a second behind.
+- For `pull_request` events, the workflow definition comes from the pull request. Anyone who can push to the repository can change the pinned SHA or the policy. People with that access are [trusted by design](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository). A bot with push access is not, but it could write a workflow that skips the guard. Pinning does not prevent this, so do not give bots that access where the credential is available. There is a second reason. The guard refuses a run that a bot's push started. If a person then closes and reopens the pull request, the new run names only people, and the bot's commit can reach a local machine.
+- The age of a response depends on the runner's clock. If that clock is slow by as much as a response is old, the response looks new. The lookup before the listing exposes a clock that is more than a second behind, and the selection then stops with `stale` before it lists any runner.
+- The program does not compare the `target` of a fallback with its labels. A `linux-x64` fallback with `windows-2025` is accepted, and the check then runs on the wrong system.
 - If the selection stops before a decision, nothing has checked the configuration. The caller then uses the fallback entries as they are.
 - Redaction in logs is [not guaranteed](https://docs.github.com/en/actions/reference/security/secure-use). The log of a job on a local runner also names its machine. People who can read the logs of the private repository can see these names.
-- These points need a check against the real service in an authorized private repository: response fields and label types, the rights of the token, clock differences, the four seconds on a hosted runner, a complete run with a local route, and a refused run that cannot read the token. It is also open whether a runner with a just-in-time configuration has the `self-hosted` label, and whether variables reach runs for forks and Dependabot. Without them, the selection fails.
+- These points need a check against the real service in an authorized private repository: response fields and label types, the rights of the token, clock differences, the four seconds on a hosted runner, a complete run with a local route, a refused run that cannot read the token, and what the caller does after the `select` job has failed, timed out or been canceled. The public tests cover only a successful job with empty outputs. It is also open whether a runner with a just-in-time configuration has the `self-hosted` label, and whether variables reach runs for forks and Dependabot. Without them, the selection fails.

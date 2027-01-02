@@ -41,12 +41,15 @@ jobs:
       run:
         shell: bash
     steps:
-      # Without these values, the next step would check out the caller.
-      - name: Identify this workflow's own revision
+      # A local runner can carry the label of a hosted one. Nothing may run there.
+      # Without the other values, the next step would check out the caller.
+      - name: Check the runner and this workflow's own revision
         env:
+          ENVIRONMENT: ${{ runner.environment }}
           REPOSITORY: ${{ job.workflow_repository }}
           REVISION: ${{ job.workflow_sha }}
         run: |
+          [[ "$ENVIRONMENT" == github-hosted ]]
           [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
           [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

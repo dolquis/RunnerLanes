@@ -3,7 +3,7 @@
 use crate::config::{split, API_ORIGIN};
 use crate::process;
 use runnerlanes_guard::secrecy::Secret;
-use runnerlanes_selector::{Label, Reply, Runner};
+use runnerlanes_selector::{Label, Page, Reply, Runner};
 use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -151,6 +151,13 @@ impl Tools {
         })
     }
 }
+
+/// A page without an age is never used, whatever it holds.
+pub const STALE: Reply<'static> = Reply::Page(Page {
+    age: None,
+    total_count: 0,
+    runners: &[],
+});
 
 pub const DENIED: Reply<'static> = Reply::Status {
     code: 401,

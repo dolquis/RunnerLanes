@@ -28,7 +28,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Time for `jq` to read a local file.
+/// Time for `jq` to read local data outside automatic mode.
 const LOCAL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Everything the program takes from its surroundings.
@@ -111,7 +111,14 @@ impl Host<'_> {
     }
 
     fn decide(&self, step: Step) -> io::Result<Outcome> {
-        let now = (self.clock)()?;
+        let (started, facts) = match step {
+            Step::Admit => ((self.clock)()?, None),
+            Step::List => {
+                let state = fs::read_to_string(self.state_file())?;
+                let (started, facts) = Facts::load(&state).ok_or(io::ErrorKind::InvalidData)?;
+                (started, Some(facts))
+            }
+        };
         let invalid = |detail: String| Outcome::Failed {
             code: "invalid_config".to_owned(),
             detail,
@@ -122,21 +129,37 @@ impl Host<'_> {
         if text.trim().contains(['\n', '\r']) {
             return Ok(invalid("write the configuration on one line".to_owned()));
         }
-        let Some(lines) = self
-            .tools
-            .decode(api::CONFIG, text.as_bytes(), LOCAL_LIMIT)?
-        else {
+        // Without the configuration there is no fallback to name. If it takes
+        // too long, the program ends without a result.
+        let limit = self.local_limit(started)?;
+        let Some(lines) = self.tools.decode(api::CONFIG, text.as_bytes(), limit)? else {
             return Ok(invalid("not valid JSON".to_owned()));
         };
         let config = match Config::parse(&lines) {
             Ok(config) => config,
             Err(place) => return Ok(invalid(place)),
         };
-        let decided = config.open(|setup, trusted| match step {
-            Step::Admit => self.admit(setup, trusted, now),
-            Step::List => self.list(setup, trusted),
+        let decided = config.open(|setup, trusted| match &facts {
+            None => self.admit(setup, trusted, started),
+            Some(facts) => self.list(setup, trusted, started, facts),
         });
         decided.unwrap_or_else(|problem| Ok(invalid(problem)))
+    }
+
+    /// Time since `started`. A start in the future would stop every limit.
+    fn since(&self, started: Duration) -> io::Result<Duration> {
+        let elapsed = (self.clock)()?.checked_sub(started);
+        elapsed.ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    /// Time for `jq` to read local data. In automatic mode it is part of the
+    /// budget.
+    fn local_limit(&self, started: Duration) -> io::Result<Duration> {
+        Ok(if self.get("MODE") == "auto" {
+            AUTO_BUDGET.saturating_sub(self.since(started)?)
+        } else {
+            LOCAL_LIMIT
+        })
     }
 
     fn admit(
@@ -145,13 +168,29 @@ impl Host<'_> {
         trusted: &trust::Policy,
         started: Duration,
     ) -> io::Result<Outcome> {
-        let elapsed = || Ok::<_, io::Error>((self.clock)()?.saturating_sub(started));
+        let elapsed = || self.since(started);
         let (mode, origin) = (self.get("MODE"), self.get("GITHUB_API_URL"));
         let payload = fs::read(self.get("GITHUB_EVENT_PATH"))?;
-        let words = self.tools.decode(api::EVENT, &payload, LOCAL_LIMIT)?;
         let event = self.get("GITHUB_EVENT_NAME");
-        let known = Facts::from_event(&event, words.as_deref().unwrap_or_default())
-            .ok_or(io::ErrorKind::InvalidData)?;
+        let limit = self.local_limit(started)?;
+        let (known, late) = match self.tools.decode(api::EVENT, &payload, limit) {
+            Ok(words) => (
+                Facts::from_event(&event, words.as_deref().unwrap_or_default())
+                    .ok_or(io::ErrorKind::InvalidData)?,
+                false,
+            ),
+            // The repository alone is enough to report the timeout.
+            Err(problem) if problem.kind() == io::ErrorKind::TimedOut => {
+                let repository = self.get("GITHUB_REPOSITORY_ID").parse().ok();
+                let known = Facts {
+                    event,
+                    repository,
+                    ..Facts::default()
+                };
+                (known, true)
+            }
+            Err(problem) => return Err(problem),
+        };
 
         // Ask GitHub only if the answer matters.
         let best = known.at_best();
@@ -159,6 +198,9 @@ impl Host<'_> {
             Progress::Fetch(fetch) => fetch,
             other => return finish(other),
         };
+        if late {
+            return finish(fetch.reply(elapsed()?, Reply::TimedOut));
+        }
         let (name, id) = (self.get("GITHUB_REPOSITORY"), self.get("GITHUB_RUN_ID"));
         let attempt = self.get("GITHUB_RUN_ATTEMPT");
         let run = RunId::new(&name, &id, &attempt).ok_or(io::ErrorKind::InvalidData)?;
@@ -180,10 +222,14 @@ impl Host<'_> {
         }
     }
 
-    fn list(&self, setup: &Setup<'_>, trusted: &trust::Policy) -> io::Result<Outcome> {
-        let state = fs::read_to_string(self.state_file())?;
-        let (started, facts) = Facts::load(&state).ok_or(io::ErrorKind::InvalidData)?;
-        let elapsed = || Ok::<_, io::Error>((self.clock)()?.saturating_sub(started));
+    fn list(
+        &self,
+        setup: &Setup<'_>,
+        trusted: &trust::Policy,
+        started: Duration,
+        facts: &Facts,
+    ) -> io::Result<Outcome> {
+        let elapsed = || self.since(started);
         let (mode, origin) = (self.get("MODE"), self.get("GITHUB_API_URL"));
         let name = self.get("GITHUB_REPOSITORY");
         let run = RunId::new(&name, "0", "0").ok_or(io::ErrorKind::InvalidData)?;
@@ -191,7 +237,7 @@ impl Host<'_> {
         let mut progress = start(setup, trusted, &facts.request(&mode, &origin), elapsed()?);
         loop {
             progress = match progress {
-                Progress::Fetch(fetch) => self.page(fetch, run.name, facts.clock, &elapsed)?,
+                Progress::Fetch(fetch) => self.page(fetch, run.name, &elapsed)?,
                 Progress::Wait(wait) => {
                     std::thread::sleep(wait.duration());
                     wait.resume(elapsed()?)
@@ -205,7 +251,6 @@ impl Host<'_> {
         &self,
         fetch: Fetch<'s, 'p>,
         name: &str,
-        clock: bool,
         elapsed: &dyn Fn() -> io::Result<Duration>,
     ) -> io::Result<Progress<'s, 'p>> {
         let Ok(token) = self.read(fetch.admitted()) else {
@@ -227,7 +272,7 @@ impl Host<'_> {
             return Ok(fetch.reply(elapsed()?, Reply::Malformed));
         };
         let page = Page {
-            age: answer.age.filter(|_| clock),
+            age: answer.age,
             total_count: listing.total,
             runners: &listing.runners(),
         };
@@ -313,7 +358,7 @@ fn routes(choices: &[Choice<'_>]) -> Outcome {
     }
     json.push('}');
     if let Some(cause) = unreadable {
-        println!("::warning title=Local runners were not used ({cause})::The runner listing could not be read, so every check uses a hosted runner. For access_denied, check whether the inventory token has expired.");
+        println!("::warning title=Local runners were not used ({cause})::The runner listing, or the lookup before it, could not be used, so every check uses a hosted runner. For access_denied, check whether the inventory token has expired.");
     }
     Outcome::Routes { json, table }
 }

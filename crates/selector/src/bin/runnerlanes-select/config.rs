@@ -2,7 +2,7 @@
 
 use runnerlanes_guard::trust::{self, AllowedRepository};
 use runnerlanes_planner::{Check, Environment, Policy, Target, POLICY_VERSION};
-use runnerlanes_selector::{Binding, Setup, RESERVED_LABELS};
+use runnerlanes_selector::{Binding, Setup, DEFAULT_LOCAL_WAIT, RESERVED_LABELS};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub struct Config<'t> {
     fallbacks: Vec<Entry<'t>>,
     checks: Vec<Job<'t>>,
     runs_on: Vec<(&'t str, Vec<&'t str>)>,
-    local_wait: Duration,
+    pub local_wait: Duration,
 }
 
 struct Entry<'t> {
@@ -73,7 +73,10 @@ pub fn split(list: &str) -> Option<Vec<&str>> {
 
 impl<'t> Config<'t> {
     pub fn parse(text: &'t str) -> Result<Self, Invalid> {
-        let mut config = Self::default();
+        let mut config = Self {
+            local_wait: DEFAULT_LOCAL_WAIT,
+            ..Self::default()
+        };
         let mut lines = text.lines();
         loop {
             // Without the last line, the output was cut off.
@@ -99,7 +102,7 @@ impl<'t> Config<'t> {
                 trust_domain: trust_domain.to_owned(),
             }),
             ["candidate", id, target, capabilities, repository, machine, purpose, acceptance] => {
-                self.candidates.push(Entry::new(id, target, capabilities)?);
+                let entry = Entry::new(id, target, capabilities)?;
                 self.bindings.push(Binding {
                     candidate: id,
                     repository: repository.parse().ok()?,
@@ -107,6 +110,7 @@ impl<'t> Config<'t> {
                     purpose,
                     acceptance,
                 });
+                self.candidates.push(entry);
             }
             ["fallback", id, target, capabilities] => {
                 self.fallbacks.push(Entry::new(id, target, capabilities)?);
@@ -155,11 +159,13 @@ impl<'t> Config<'t> {
             if !self.repositories.iter().any(|r| r.id == binding.repository) {
                 return Err(format!("candidates[{index}].repository"));
             }
-            // The library tells equal purposes apart by their target. The
-            // labels of a job cannot.
+            // The library also looks at the target and at which label is which.
+            // A job only asks for a set of labels, so a purpose must be unique.
             let twin = |other: &Binding<'_>| {
                 other.repository == binding.repository
-                    && other.purpose.eq_ignore_ascii_case(binding.purpose)
+                    && (other.purpose.eq_ignore_ascii_case(binding.purpose)
+                        || other.purpose.eq_ignore_ascii_case(binding.acceptance)
+                        || other.acceptance.eq_ignore_ascii_case(binding.purpose))
             };
             if self.bindings[..index].iter().any(twin) {
                 return Err(format!("candidates[{index}].purpose"));
@@ -167,8 +173,9 @@ impl<'t> Config<'t> {
         }
 
         // Each route leads to one entry. A candidate's labels must lead to its
-        // own runner, and a fallback's labels must never lead to a local one.
-        // A runner takes a job without `self-hosted` too if the labels fit.
+        // own runner. Nothing checks a further label against the listing, and a
+        // job that asks for a missing one would wait. A fallback's labels must never lead to a
+        // local runner. It takes a job without `self-hosted` too if they fit.
         let candidate = |id: &str| self.bindings.iter().find(|b| b.candidate == id);
         let used = self.runs_on.iter();
         let local: BTreeSet<String> = used
@@ -181,7 +188,10 @@ impl<'t> Config<'t> {
         for (index, (id, labels)) in self.runs_on.iter().enumerate() {
             let has = |name: &str| labels.iter().any(|label| label.eq_ignore_ascii_case(name));
             let right = match candidate(id) {
-                Some(own) => [LOCAL, own.purpose, own.acceptance].into_iter().all(has),
+                Some(own) => {
+                    let needed = [LOCAL, own.purpose, own.acceptance];
+                    labels.len() == needed.len() && needed.into_iter().all(has)
+                }
                 None => {
                     self.fallbacks.iter().any(|f| f.id == *id)
                         && !labels.iter().any(|label| local.contains(&lower(label)))

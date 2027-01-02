@@ -1,9 +1,9 @@
 //! What GitHub says about the run, and how it gets from one step to the next.
 
-use crate::api::{self, Tools};
+use crate::api::{self, Tools, STALE};
 use runnerlanes_guard::secrecy::Secret;
 use runnerlanes_guard::trust::Request;
-use runnerlanes_selector::Reply;
+use runnerlanes_selector::{Reply, MAX_AGE};
 use std::io;
 use std::thread;
 use std::time::Duration;
@@ -19,8 +19,6 @@ pub struct Facts {
     pub author: Option<String>,
     pub actor: Option<String>,
     pub triggering_actor: Option<String>,
-    /// Whether this machine's clock agreed with the server.
-    pub clock: bool,
 }
 
 fn word(text: &str) -> Option<String> {
@@ -78,7 +76,9 @@ impl Facts {
     }
 
     /// Complete the facts from the run and the repository as they are now.
-    /// The sources must agree. Where they do not, the fact is unknown.
+    /// The sources must agree. Where they do not, the fact is unknown. Both
+    /// answers must be as fresh as a listing. An unknown age also shows that
+    /// this machine's clock is slow, and then no later age could be trusted.
     pub fn look_up(
         &self,
         tools: &Tools,
@@ -99,6 +99,12 @@ impl Facts {
             (Ok(run), Ok(repository)) => (run, repository),
             (Err(reply), _) | (_, Err(reply)) => return Ok(Err(reply)),
         };
+        if [&run, &repository]
+            .iter()
+            .any(|a| a.age.is_none_or(|age| age > MAX_AGE))
+        {
+            return Ok(Err(STALE));
+        }
         let run_words: Vec<&str> = run.words.trim_end().split(' ').collect();
         let repository_words: Vec<&str> = repository.words.trim_end().split(' ').collect();
         let (
@@ -125,7 +131,6 @@ impl Facts {
             actor: word(actor),
             // A later attempt says nothing about who started this one.
             triggering_actor: word(triggering_actor).filter(|_| run_attempt == attempt),
-            clock: run.age.is_some() && repository.age.is_some(),
         }))
     }
 
@@ -142,15 +147,13 @@ impl Facts {
             word(&self.author),
             word(&self.actor),
             word(&self.triggering_actor),
-            self.clock.to_string(),
         ]
         .join(" ")
     }
 
     pub fn load(line: &str) -> Option<(Duration, Self)> {
         let words: Vec<&str> = line.split(' ').collect();
-        let [started, event, repository, visibility, head, author, actor, triggering, clock] =
-            words[..]
+        let [started, event, repository, visibility, head, author, actor, triggering] = words[..]
         else {
             return None;
         };
@@ -162,7 +165,6 @@ impl Facts {
             author: word(author),
             actor: word(actor),
             triggering_actor: word(triggering),
-            clock: clock.parse().ok()?,
         };
         Some((Duration::from_millis(started.parse().ok()?), facts))
     }
