@@ -23,8 +23,6 @@ The [planner](../crates/planner/src/lib.rs) takes an ordered list of targets and
 * The local count is always the maximum for the snapshot. When slots run short, checks with a larger priority value are placed first and ties follow policy order. Priority does not decide which machine a check gets. Machines are tried in snapshot order.
 * The result has one decision per check in policy order. It carries the candidate or fallback ID from the policy and one reason. Machine IDs are never returned.
 
-The [selector's local-only mode](selector.md#queue-in-local-only-mode) has its own placement rules, because it may queue several checks on one machine.
-
 The first matching reason applies.
 
 | Reason | Meaning |
@@ -36,9 +34,11 @@ The first matching reason applies.
 | `NotAccepting` | Suitable candidates exist, but none is accepting. Stopped, busy and stale machines are not told apart |
 | `SlotTaken` | Every machine accepting a suitable candidate is used by another check |
 
+The [selector's local-only mode](selector.md#queue-in-local-only-mode) has its own placement rules, because it may queue several checks on one machine.
+
 ## Planned integration
 
-The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline.
+The [control-plane proposal](control-plane.md) describes authorization, local commands, lifecycle and recovery. The [architecture decisions](decisions.md) explain why admission belongs to the host and why the planner stays offline. The hosted selector exists as a [reusable workflow](selector.md) that is tested with synthetic data only. The other parts are proposals.
 
 | Layer | Responsibility | Failure behavior |
 | --- | --- | --- |

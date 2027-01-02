@@ -586,6 +586,29 @@ fn a_mislabeled_registration_occupies_the_machine_it_names() {
 }
 
 #[test]
+fn a_purpose_label_of_another_repository_explains_nothing() {
+    // Repository 8 uses the same label for Linux. Here it stays a wrong label.
+    let bindings = [
+        BINDINGS[0],
+        Binding {
+            repository: 8,
+            ..bind("pc-linux", "other", "pc-win")
+        },
+        BINDINGS[2],
+    ];
+    let bindings = Vec::leak(bindings.to_vec());
+    let setup = Setup::new(policy(&[WINDOWS]), bindings, DEFAULT_LOCAL_WAIT).unwrap();
+    let wrong = Runner {
+        id: 9,
+        os: "Linux",
+        ..closed(pc_windows())
+    };
+    let listing = page(&[pc_windows(), offline(busy(wrong)), offline(box_windows())]);
+    let outcome = listed(&setup, AUTO, &[listing]);
+    assert_eq!(show(&outcome), ["windows=hosted-windows:not_accepting"]);
+}
+
+#[test]
 fn an_ambiguous_listing_is_not_awaited() {
     let twin = Runner {
         id: 9,

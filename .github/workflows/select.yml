@@ -1,0 +1,74 @@
+name: Select routes
+
+# Called by other repositories. The guide is docs/selector.md.
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: auto, local_only or hosted_only
+        type: string
+        required: true
+    secrets:
+      # Not confidential by itself. As a secret, it stays out of the job log.
+      config:
+        description: Configuration as JSON on one line
+        required: false
+      inventory_token:
+        description: Token that may only list the runners of this repository
+        required: false
+    outputs:
+      routes:
+        description: JSON object from check ID to kind, ID and reason
+        value: ${{ jobs.select.outputs.routes }}
+      failure:
+        description: Reason code if there must be no routes
+        value: ${{ jobs.select.outputs.failure }}
+
+permissions: {}
+
+jobs:
+  select:
+    name: Select routes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # Look up who started the run
+      contents: read
+    outputs:
+      routes: ${{ steps.list.outputs.routes || steps.admit.outputs.routes }}
+      failure: ${{ steps.list.outputs.failure || steps.admit.outputs.failure }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Without these values, the next step would check out the caller.
+      - name: Identify this workflow's own revision
+        env:
+          REPOSITORY: ${{ job.workflow_repository }}
+          REVISION: ${{ job.workflow_sha }}
+        run: |
+          [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Build the selector
+        run: cargo build --release --locked --offline --package runnerlanes-selector --bin runnerlanes-select
+      - name: Evaluate the request
+        id: admit
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIG: ${{ secrets.config }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: target/release/runnerlanes-select admit
+      # The only step that receives the inventory token.
+      - name: List runners
+        id: list
+        if: steps.admit.outputs.admitted == 'true'
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIG: ${{ secrets.config }}
+          INVENTORY_TOKEN: ${{ secrets.inventory_token }}
+        run: target/release/runnerlanes-select list

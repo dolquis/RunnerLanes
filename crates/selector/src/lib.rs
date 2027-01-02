@@ -20,7 +20,7 @@ pub use session::{
     start, Fetch, Progress, Wait, AUTO_BUDGET, LOCAL_INTERVAL, MAX_RELISTS, MIN_REQUEST_TIME,
     RELIST_INTERVAL, REQUEST_TIMEOUT,
 };
-pub use setup::{Binding, Setup, SetupError, DEFAULT_LOCAL_WAIT, MAX_LOCAL_WAIT};
+pub use setup::{Binding, Setup, SetupError, DEFAULT_LOCAL_WAIT, MAX_LOCAL_WAIT, RESERVED_LABELS};
 
 use runnerlanes_guard::trust::Refusal;
 use runnerlanes_planner::CheckRoute;

@@ -157,3 +157,143 @@ jobs:
         run: cargo test --workspace --all-targets --locked --offline
       - name: Simulate one pull request
         run: cargo run --locked --offline --example one_pr
+
+  selector-adapter:
+    name: Selector with a synthetic API
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Time the build that every selection needs
+        run: time cargo build --release --locked --offline --package runnerlanes-selector --bin runnerlanes-select
+        shell: bash
+      - name: Run curl and jq against a server on this machine
+        run: cargo test --locked --offline --package runnerlanes-selector --bin runnerlanes-select -- --include-ignored
+
+  # Call the reusable workflow as another repository would. This repository is
+  # public, so the event alone refuses it. No job here has a secret.
+  selector-hosted-only:
+    name: Select hosted only
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/select.yml
+    with:
+      mode: hosted_only
+    secrets:
+      config: >-
+        {"version":1,"repositories":[],"candidates":[],"fallbacks":[{"id":"hosted-linux","target":"linux-x64"}],
+        "checks":[{"id":"linux","target":"linux-x64","candidates":[],"fallback":"hosted-linux"}],
+        "runs_on":{"hosted-linux":"ubuntu-24.04"}}
+
+  selector-auto:
+    name: Select automatically
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/select.yml
+    with:
+      mode: auto
+    secrets:
+      config: >-
+        {"version":1,"repositories":[{"id":${{ github.repository_id }},"trust_domain":"synthetic"}],"candidates":[],
+        "fallbacks":[{"id":"hosted-linux","target":"linux-x64"}],
+        "checks":[{"id":"linux","target":"linux-x64","candidates":[],"fallback":"hosted-linux"}],
+        "runs_on":{"hosted-linux":"ubuntu-24.04"}}
+
+  selector-unknown-mode:
+    name: Select with an unknown mode
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/select.yml
+    with:
+      mode: fast
+    secrets:
+      config: >-
+        {"version":1,"repositories":[],"candidates":[],"fallbacks":[{"id":"hosted-linux","target":"linux-x64"}],
+        "checks":[{"id":"linux","target":"linux-x64","candidates":[],"fallback":"hosted-linux"}],
+        "runs_on":{"hosted-linux":"ubuntu-24.04"}}
+
+  # Stands in for a selection that stopped before it reached a decision.
+  selector-no-result:
+    name: Selection without a result
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      routes: ${{ steps.build.outputs.routes }}
+      failure: ${{ steps.build.outputs.failure }}
+    steps:
+      - name: Fail like a broken build
+        id: build
+        continue-on-error: true
+        run: exit 1
+
+  # The next three jobs use the expressions from docs/selector.md. Their mode
+  # counts as auto, so they omit its comparison.
+  caller-with-routes:
+    name: Caller with routes
+    needs: selector-auto
+    if: ${{ !cancelled() && needs.selector-auto.outputs.failure == '' }}
+    runs-on: ${{ fromJSON('{"hosted-linux":"ubuntu-24.04"}')[fromJSON(needs.selector-auto.outputs.routes || '{"linux":{"id":"none"}}').linux.id] }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: "true"
+
+  caller-without-result:
+    name: Caller without a result
+    needs: selector-no-result
+    if: ${{ !cancelled() && needs.selector-no-result.outputs.failure == '' }}
+    runs-on: ${{ fromJSON('{"hosted-linux":"ubuntu-24.04"}')[fromJSON(needs.selector-no-result.outputs.routes || '{"linux":{"id":"hosted-linux"}}').linux.id] }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: "true"
+
+  caller-after-failure:
+    name: Caller after a failure (must be skipped)
+    needs: selector-unknown-mode
+    if: ${{ !cancelled() && needs.selector-unknown-mode.outputs.failure == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: "false"
+
+  selector-contract:
+    name: Selector outputs
+    needs:
+      - selector-hosted-only
+      - selector-auto
+      - selector-unknown-mode
+      - selector-no-result
+      - caller-with-routes
+      - caller-without-result
+      - caller-after-failure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Compare every outcome
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key) \(.value.result) \(.value.outputs | tojson)"' <<<"$NEEDS"
+          routes() { jq -cn --arg reason "$1" '{linux: {kind: "hosted", id: "hosted-linux", reason: $reason}}'; }
+          # An output without a value can be absent or empty.
+          jq -e --arg hosted "$(routes hosted_only)" --arg refused "$(routes not_private)" '
+            map_values(.outputs |= with_entries(select(.value != "")))
+            | (.["selector-hosted-only"] == {result: "success", outputs: {routes: $hosted}})
+            and (.["selector-auto"] == {result: "success", outputs: {routes: $refused}})
+            and (.["selector-unknown-mode"] == {result: "success", outputs: {failure: "unknown_mode"}})
+            and (.["selector-no-result"] == {result: "success", outputs: {}})
+            and .["caller-with-routes"].result == "success"
+            and .["caller-without-result"].result == "success"
+            and .["caller-after-failure"].result == "skipped"
+          ' <<<"$NEEDS"

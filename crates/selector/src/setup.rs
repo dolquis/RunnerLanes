@@ -11,7 +11,7 @@ pub const MAX_LOCAL_WAIT: Duration = Duration::from_secs(60);
 
 /// Labels that GitHub gives to runners by itself. They say nothing about the
 /// purpose of a runner or whether it accepts work.
-const RESERVED_LABELS: [&str; 7] = [
+pub const RESERVED_LABELS: [&str; 7] = [
     "self-hosted",
     "windows",
     "linux",
