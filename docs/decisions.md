@@ -31,3 +31,11 @@ The host service will need to refuse untrusted requests, separate work areas, li
 Keep them in [one crate](../crates/guard/src/lib.rs) of the root workspace, with a module for each concern and no external dependency or unsafe code. The crate does not depend on the planner. It has its own small types for operating system and architecture.
 
 The standard offline checks cover both crates. The caller still has to supply verified facts, open the vault, create directories and enforce permissions. Two sets of platform types need a conversion where the service uses both.
+
+## ADR-005. Trust everyone who can push to an allowed repository
+
+A list of approved people would need upkeep and could disagree with GitHub's own access settings. Repository visibility and a branch in the same repository do not prove who wrote a change, but only an account with write access can push that branch.
+
+Admit `push`, `pull_request` and `workflow_dispatch` from repositories that the policy lists by ID, if they are private and the head is in the same repository. Refuse public and internal repositories, forks and every bot. Apply this to the pull request author, the original actor and whoever started a rerun. Do not keep a list of people.
+
+Write access to an allowed repository therefore grants the ability to run code on the local machines. Review that access before listing a repository and whenever its members, teams, deploy keys or apps change. A bot that acts through a person's account looks like that person.

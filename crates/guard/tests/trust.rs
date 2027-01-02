@@ -1,0 +1,349 @@
+//! Trust decisions and work areas with synthetic repositories.
+
+use runnerlanes_guard::secrecy::Secret;
+use runnerlanes_guard::trust::*;
+use runnerlanes_guard::workspace::*;
+use runnerlanes_guard::{Destination::*, Os};
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+const ORIGIN: &str = "https://api.example.test";
+
+const PUSH: Request = Request {
+    mode: "auto",
+    api_origin: ORIGIN,
+    event: "push",
+    repository: Some(7),
+    visibility: Some("private"),
+    head_repository: Some(7),
+    author: None,
+    actor: Some("User"),
+    triggering_actor: Some("User"),
+};
+const PULL: Request = Request {
+    event: "pull_request",
+    author: Some("User"),
+    ..PUSH
+};
+
+fn allow(id: u64, trust_domain: &str) -> AllowedRepository {
+    AllowedRepository {
+        id,
+        trust_domain: trust_domain.into(),
+    }
+}
+
+fn policy() -> Policy {
+    Policy::new(ORIGIN, vec![allow(7, "team"), allow(8, "team")]).unwrap()
+}
+
+#[derive(Default)]
+struct FakeVault {
+    reads: Cell<usize>,
+    locked: bool,
+}
+
+impl Vault for FakeVault {
+    type Error = &'static str;
+
+    fn read(&self, _: &Admitted<'_>) -> Result<Secret, Self::Error> {
+        self.reads.set(self.reads.get() + 1);
+        if self.locked {
+            return Err("locked");
+        }
+        Ok(Secret::new("m".repeat(40)).unwrap())
+    }
+}
+
+#[test]
+fn allowed_requests_read_the_credential_once() {
+    let policy = policy();
+    let dispatch = Request {
+        event: "workflow_dispatch",
+        ..PUSH
+    };
+    let local_only = Request {
+        mode: "local_only",
+        ..PULL
+    };
+    for request in [PUSH, PULL, dispatch, local_only] {
+        let vault = FakeVault::default();
+        let (admitted, _) = open_credential(&policy, &request, &vault).unwrap();
+        assert_eq!(vault.reads.get(), 1);
+        assert_eq!(admitted.repository(), 7);
+        assert_eq!(admitted.trust_domain(), "team");
+        assert_eq!(admitted.api_origin(), ORIGIN);
+    }
+}
+
+#[test]
+fn a_vault_failure_is_not_reported_as_a_refusal() {
+    let vault = FakeVault {
+        locked: true,
+        ..FakeVault::default()
+    };
+    let error = open_credential(&policy(), &PUSH, &vault).unwrap_err();
+    assert_eq!(error, AccessError::Vault("locked"));
+}
+
+#[test]
+fn refused_requests_never_reach_the_vault_in_any_mode() {
+    use Refusal::*;
+    let bot = Some("Bot");
+    let mut cases = vec![];
+    for event in [
+        "pull_request_target",
+        "workflow_run",
+        "issue_comment",
+        "schedule",
+        "Push",
+        "",
+    ] {
+        cases.push((Request { event, ..PUSH }, EventNotAllowed));
+    }
+    for api_origin in [
+        "http://api.example.test",
+        "https://API.example.test",
+        "https://api.example.test/",
+        "https://api.example.test.",
+        "https://api.example.test:443",
+        "https://user@api.example.test",
+        "https://api.example.test@other.test",
+        "https://other.test",
+        "",
+    ] {
+        cases.push((Request { api_origin, ..PUSH }, EndpointNotAllowed));
+    }
+    for repository in [None, Some(0), Some(9)] {
+        let head_repository = repository;
+        let request = Request {
+            repository,
+            head_repository,
+            ..PULL
+        };
+        cases.push((request, RepositoryNotAllowed));
+    }
+    for visibility in [None, Some("public"), Some("internal"), Some("Private")] {
+        cases.push((Request { visibility, ..PULL }, NotPrivate));
+    }
+    // Repository 8 is allowed on its own. It is still a different head.
+    for head_repository in [None, Some(8), Some(9)] {
+        for request in [PUSH, PULL] {
+            let request = Request {
+                head_repository,
+                ..request
+            };
+            cases.push((request, ForeignHead));
+        }
+    }
+    // The first case is a bot's pull request that a person reran.
+    cases.extend([
+        (
+            Request {
+                author: bot,
+                ..PULL
+            },
+            Automation,
+        ),
+        (Request { actor: bot, ..PULL }, Automation),
+        (Request { actor: bot, ..PUSH }, Automation),
+        (
+            Request {
+                author: bot,
+                ..PUSH
+            },
+            Automation,
+        ),
+    ]);
+    let triggering_actor = bot;
+    cases.push((
+        Request {
+            triggering_actor,
+            ..PULL
+        },
+        Automation,
+    ));
+    for kind in [None, Some("Organization"), Some("user"), Some("")] {
+        let (author, actor, triggering_actor) = (kind, kind, kind);
+        cases.extend([
+            (Request { author, ..PULL }, UnknownActor),
+            (Request { actor, ..PULL }, UnknownActor),
+            (Request { actor, ..PUSH }, UnknownActor),
+            (
+                Request {
+                    triggering_actor,
+                    ..PUSH
+                },
+                UnknownActor,
+            ),
+        ]);
+    }
+
+    let policy = policy();
+    for (request, refusal) in cases {
+        for (mode, expected) in [
+            ("auto", refusal),
+            ("local_only", refusal),
+            ("hosted_only", HostedOnly),
+            ("LOCAL_ONLY", UnknownMode),
+            ("", UnknownMode),
+        ] {
+            let request = Request { mode, ..request };
+            let vault = FakeVault::default();
+            let error = open_credential(&policy, &request, &vault).unwrap_err();
+            assert_eq!(error, AccessError::Refused(expected), "{request:?}");
+            assert_eq!(vault.reads.get(), 0, "{request:?}");
+        }
+    }
+}
+
+#[test]
+fn hosted_and_unknown_modes_refuse_an_allowed_request() {
+    for (mode, expected) in [
+        ("hosted_only", Refusal::HostedOnly),
+        ("force", Refusal::UnknownMode),
+    ] {
+        let vault = FakeVault::default();
+        let request = Request { mode, ..PUSH };
+        let error = open_credential(&policy(), &request, &vault).unwrap_err();
+        assert_eq!(error, AccessError::Refused(expected));
+        assert_eq!(vault.reads.get(), 0);
+    }
+}
+
+#[test]
+fn an_invalid_policy_is_refused_as_a_whole() {
+    use PolicyError::*;
+    for origin in [
+        "",
+        "https://",
+        "http://api.example.test",
+        "https://api.example.test/",
+        "https://Api.example.test",
+        "https://api.example.test:443",
+        "https://a@b.test",
+        "https://a..test",
+        "https://-a.test",
+    ] {
+        assert_eq!(Policy::new(origin, vec![]).unwrap_err(), InvalidOrigin);
+    }
+    for domain in ["", "Team", "a/b", "..", "nul"] {
+        let error = Policy::new(ORIGIN, vec![allow(7, domain)]).unwrap_err();
+        assert_eq!(error, InvalidTrustDomain);
+    }
+    let error = Policy::new(ORIGIN, vec![allow(7, "a"), allow(7, "b")]).unwrap_err();
+    assert_eq!(error, DuplicateRepository);
+}
+
+const NATIVE: Placement = Placement {
+    slot: "slot-a",
+    destination: Native,
+    os: Os::Windows,
+    arch: Arch::X64,
+    toolchain: "1.90.0-x86_64-pc-windows-msvc",
+};
+
+fn place(repository: u64, domain: &str, placement: &Placement, registration: u64) -> Areas {
+    let policy = Policy::new(ORIGIN, vec![allow(repository, domain)]).unwrap();
+    let request = Request {
+        repository: Some(repository),
+        head_repository: Some(repository),
+        ..PUSH
+    };
+    let admitted = evaluate(&policy, &request).unwrap();
+    areas(&admitted, placement, registration).unwrap()
+}
+
+#[test]
+fn a_cache_is_reused_only_when_the_whole_key_matches() {
+    let first = place(7, "team", &NATIVE, 101);
+    let next = place(7, "team", &NATIVE, 102);
+    assert_eq!(first.cache, next.cache);
+    assert_ne!(first.work, next.work);
+
+    let n = NATIVE;
+    let others = [
+        place(8, "team", &n, 101),
+        place(7, "release", &n, 101),
+        place(
+            7,
+            "team",
+            &Placement {
+                slot: "slot-b",
+                ..n
+            },
+            101,
+        ),
+        place(
+            7,
+            "team",
+            &Placement {
+                destination: Guest,
+                ..n
+            },
+            101,
+        ),
+        place(7, "team", &Placement { os: Os::Linux, ..n }, 101),
+        place(7, "team", &Placement { os: Os::MacOs, ..n }, 101),
+        place(
+            7,
+            "team",
+            &Placement {
+                arch: Arch::Arm64,
+                ..n
+            },
+            101,
+        ),
+        place(
+            7,
+            "team",
+            &Placement {
+                toolchain: "1.91.0",
+                ..n
+            },
+            101,
+        ),
+    ];
+    let mut paths = BTreeSet::from([first.cache, first.work]);
+    for other in others {
+        assert!(other.cache.is_relative() && other.work.is_relative());
+        assert!(paths.insert(other.cache));
+        assert!(paths.insert(other.work));
+    }
+    // No directory lies inside another, so cleanup cannot cross a boundary.
+    for outer in &paths {
+        assert!(!paths.iter().any(|p| p != outer && p.starts_with(outer)));
+    }
+}
+
+#[test]
+fn labels_that_could_escape_or_collide_are_refused() {
+    let policy = policy();
+    let admitted = evaluate(&policy, &PUSH).unwrap();
+    let long = "a".repeat(41);
+    for label in [
+        "", ".", "..", ".a", "a.", "a/b", "a\\b", "a:b", "a b", "A", "é", "con", "nul.txt", "com1",
+        "lpt9.a", &long,
+    ] {
+        let slot = Placement {
+            slot: label,
+            ..NATIVE
+        };
+        assert_eq!(areas(&admitted, &slot, 1), Err(InvalidLabel::Slot));
+        let toolchain = Placement {
+            toolchain: label,
+            ..NATIVE
+        };
+        assert_eq!(
+            areas(&admitted, &toolchain, 1),
+            Err(InvalidLabel::Toolchain)
+        );
+    }
+    for label in ["a", "console", "com10", "nightly-2026-01-01", &long[..40]] {
+        let slot = Placement {
+            slot: label,
+            ..NATIVE
+        };
+        assert!(areas(&admitted, &slot, 1).is_ok());
+    }
+}

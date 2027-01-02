@@ -1,5 +1,7 @@
 //! Offline building blocks for the management side of a host.
 //!
+//! [`trust`] decides whether a request may reach the management credential.
+//! [`workspace`] names the directories that an admitted request may use.
 //! [`environment`] and [`handoff`] control what a worker receives.
 //! [`secrecy`] removes known secrets from text before it leaves the process.
 //!
@@ -9,6 +11,8 @@
 pub mod environment;
 pub mod handoff;
 pub mod secrecy;
+pub mod trust;
+pub mod workspace;
 
 /// Operating system that runs the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -32,9 +32,13 @@ The [guard library](../crates/guard/src/lib.rs) works on values that its caller 
 
 | Module | What it decides | What the caller must do |
 | --- | --- | --- |
+| [`trust`](../crates/guard/src/trust.rs) | Whether a request may reach the vault. The vault interface accepts only an admitted request. Local-only mode passes the same checks. Hosted-only and unknown modes are refused | Take the facts from GitHub. Treat a refusal as no local capacity and leave the hosted route to the selector |
+| [`workspace`](../crates/guard/src/workspace.rs) | Relative cache and work paths from the repository ID, trust domain, slot, native or guest worker, OS, architecture and toolchain. A work path also has the registration ID and is never reused | Create the work directory and fail if it exists. Set ACLs and refuse links |
 | [`environment`](../crates/guard/src/environment.rs) | The worker's complete environment from named rules. Paths and account names need fixed values. A guest inherits nothing. Names that suggest a credential and values that contain a registered secret are refused | Choose the rules for each platform and supply the execution account's paths |
 | [`handoff`](../crates/guard/src/handoff.rs) | Delivery of one just-in-time configuration over standard input. Other registration material is refused | Run a launcher in the worker's account and close the stream |
 | [`secrecy`](../crates/guard/src/secrecy.rs) | Replacement of registered secrets in text and streams, and a scan that reports only the output's name and position | Register every secret, route each output through it and call `finish` when a stream ends |
+
+A request is admitted only for `push`, `pull_request` or `workflow_dispatch` in a listed private repository, with its head in the same repository. A bot as author, actor or rerun initiator refuses it, and so does any missing fact. There is no list of people. [Everyone who can push](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository) to that repository can run code under `rl-exec`. Write access to the repository is part of this boundary.
 
 Redaction has limits. It finds the exact value, base64, percent-encoding and JSON escapes. It misses hexadecimal, UTF-16, line-wrapped base64, compressed, encrypted or hashed forms and most fragments. It cannot clean a memory dump. Keep free text out of replies and diagnostics, and treat redaction as a second check.
 
