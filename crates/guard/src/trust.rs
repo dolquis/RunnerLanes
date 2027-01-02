@@ -147,31 +147,63 @@ pub fn evaluate<'a>(policy: &'a Policy, request: &Request<'_>) -> Result<Admitte
         "hosted_only" => return Err(Refusal::HostedOnly),
         _ => return Err(Refusal::UnknownMode),
     }
-    if request.api_origin != policy.api_origin {
+    let job = Job {
+        api_origin: request.api_origin,
+        event: request.event,
+        repository: request.repository,
+        visibility: request.visibility,
+        head_repository: request.head_repository,
+        author: request.author,
+        actor: request.actor,
+        triggering_actor: request.triggering_actor,
+    };
+    let repository = allowed_job(policy, &job)?;
+    Ok(Admitted { policy, repository })
+}
+
+/// Facts about a job that was already assigned to a local runner, as GitHub
+/// spells them. `None` means unknown. The fields mean the same as in
+/// [`Request`]. An assigned job has no mode.
+#[derive(Debug, Clone, Copy)]
+pub struct Job<'a> {
+    pub api_origin: &'a str,
+    pub event: &'a str,
+    pub repository: Option<u64>,
+    pub visibility: Option<&'a str>,
+    pub head_repository: Option<u64>,
+    pub author: Option<&'a str>,
+    pub actor: Option<&'a str>,
+    pub triggering_actor: Option<&'a str>,
+}
+
+/// Decide whether an assigned job may run its steps.
+///
+/// A runner is registered before any job is known, and GitHub assigns whatever
+/// matches its labels. The runner's job-started hook has to call this and fail
+/// the job on a refusal. The rules are those of [`evaluate`].
+pub fn evaluate_job(policy: &Policy, job: &Job<'_>) -> Result<(), Refusal> {
+    allowed_job(policy, job).map(|_| ())
+}
+
+fn allowed_job<'a>(policy: &'a Policy, job: &Job<'_>) -> Result<&'a AllowedRepository, Refusal> {
+    if job.api_origin != policy.api_origin {
         return Err(Refusal::EndpointNotAllowed);
     }
-    let pull_request = request.event == "pull_request";
-    if !pull_request && !matches!(request.event, "push" | "workflow_dispatch") {
+    let pull_request = job.event == "pull_request";
+    if !pull_request && !matches!(job.event, "push" | "workflow_dispatch") {
         return Err(Refusal::EventNotAllowed);
     }
-    let repository = policy
-        .repositories
-        .iter()
-        .find(|allowed| Some(allowed.id) == request.repository)
-        .ok_or(Refusal::RepositoryNotAllowed)?;
-    if request.visibility != Some("private") {
-        return Err(Refusal::NotPrivate);
-    }
-    if request.head_repository != Some(repository.id) {
+    let repository = allowed_repository(policy, job.repository, job.visibility)?;
+    if job.head_repository != Some(repository.id) {
         return Err(Refusal::ForeignHead);
     }
     // A person can rerun a bot's pull request, and a bot can push to a
     // person's. Check every account that is involved.
-    let accounts = [request.author, request.actor, request.triggering_actor];
+    let accounts = [job.author, job.actor, job.triggering_actor];
     if accounts.contains(&Some("Bot")) {
         return Err(Refusal::Automation);
     }
-    let first = if pull_request || request.author.is_some() {
+    let first = if pull_request || job.author.is_some() {
         0
     } else {
         1
@@ -179,7 +211,63 @@ pub fn evaluate<'a>(policy: &'a Policy, request: &Request<'_>) -> Result<Admitte
     if accounts[first..].iter().any(|kind| *kind != Some("User")) {
         return Err(Refusal::UnknownActor);
     }
-    Ok(Admitted { policy, repository })
+    Ok(repository)
+}
+
+fn allowed_repository<'a>(
+    policy: &'a Policy,
+    id: Option<u64>,
+    visibility: Option<&str>,
+) -> Result<&'a AllowedRepository, Refusal> {
+    let repository = policy
+        .repositories
+        .iter()
+        .find(|allowed| Some(allowed.id) == id)
+        .ok_or(Refusal::RepositoryNotAllowed)?;
+    if visibility != Some("private") {
+        return Err(Refusal::NotPrivate);
+    }
+    Ok(repository)
+}
+
+/// Facts about a repository, read again before every registration. `None`
+/// means unknown.
+#[derive(Debug, Clone, Copy)]
+pub struct RepositoryFacts<'a> {
+    /// Origin of the API that the caller intends to contact.
+    pub api_origin: &'a str,
+    pub repository: Option<u64>,
+    pub visibility: Option<&'a str>,
+}
+
+/// Proof that [`evaluate_registration`] accepted a repository. It cannot be
+/// built elsewhere. It says nothing about a job, which [`evaluate_job`] has to
+/// check after GitHub assigns one.
+#[derive(Debug)]
+pub struct Eligible<'a> {
+    repository: &'a AllowedRepository,
+}
+
+impl Eligible<'_> {
+    pub fn repository(&self) -> u64 {
+        self.repository.id
+    }
+
+    pub fn trust_domain(&self) -> &str {
+        &self.repository.trust_domain
+    }
+}
+
+/// Decide whether a runner may be registered for a repository now.
+pub fn evaluate_registration<'a>(
+    policy: &'a Policy,
+    facts: &RepositoryFacts<'_>,
+) -> Result<Eligible<'a>, Refusal> {
+    if facts.api_origin != policy.api_origin {
+        return Err(Refusal::EndpointNotAllowed);
+    }
+    let repository = allowed_repository(policy, facts.repository, facts.visibility)?;
+    Ok(Eligible { repository })
 }
 
 /// Storage for the management credential.

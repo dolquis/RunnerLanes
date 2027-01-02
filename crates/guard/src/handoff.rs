@@ -11,11 +11,13 @@
 use crate::secrecy::Secret;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 // Windows limits one variable to 32,767 characters.
 const MAX_LEN: usize = 30_000;
 const VARIABLE: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
+const HOOK_VARIABLE: &str = "ACTIONS_RUNNER_HOOK_JOB_STARTED";
 
 /// The text does not look like a base64-encoded JSON object, or is too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,39 @@ impl fmt::Display for NotJitConfig {
 }
 
 impl std::error::Error for NotJitConfig {}
+
+/// The script that checks an assigned job before its steps run.
+///
+/// The runner fails the job if the script ends with an error. A `.env` file in
+/// the runner's directory overrides the variable that names the script, and a
+/// writable script or PowerShell profile can change what it does. The caller
+/// has to keep all of them out of the worker account's reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobHook(PathBuf);
+
+/// The path is relative, or is not a `.sh` or `.ps1` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidHook;
+
+impl fmt::Display for InvalidHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid_hook")
+    }
+}
+
+impl std::error::Error for InvalidHook {}
+
+impl JobHook {
+    pub fn new(script: &Path) -> Result<Self, InvalidHook> {
+        let supported = script
+            .extension()
+            .is_some_and(|extension| extension == "sh" || extension == "ps1");
+        if !script.is_absolute() || !supported {
+            return Err(InvalidHook);
+        }
+        Ok(Self(script.to_owned()))
+    }
+}
 
 /// An encoded just-in-time configuration, as returned by GitHub.
 #[derive(Debug)]
@@ -87,5 +122,13 @@ impl JitConfig {
         // `new` accepts ASCII only, so the conversion cannot lose data.
         runner.env(VARIABLE, &*String::from_utf8_lossy(self.0.expose()));
         runner.spawn()
+    }
+
+    /// Like [`start`](Self::start), with a check of the assigned job. An
+    /// [`Allowlist`](crate::environment::Allowlist) refuses the hook's variable,
+    /// so this is the only way to set it.
+    pub fn start_with_hook(self, mut runner: Command, hook: &JobHook) -> io::Result<Child> {
+        runner.env(HOOK_VARIABLE, &hook.0);
+        self.start(runner)
     }
 }

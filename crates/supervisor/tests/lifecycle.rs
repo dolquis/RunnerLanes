@@ -1,0 +1,646 @@
+//! One slot through registration, jobs, stops and faults, in a synthetic world.
+
+mod common;
+
+use common::*;
+use runnerlanes_supervisor::ports::{Liveness, RegisterError, StartError};
+use runnerlanes_supervisor::service::{Command, Turn};
+use runnerlanes_supervisor::state::*;
+use std::time::Duration;
+
+fn resumed(test: &str) -> Rig {
+    let mut rig = Rig::new(test);
+    rig.command(Command::Resume);
+    rig
+}
+
+fn reason(rig: &mut Rig) -> Option<Reason> {
+    rig.service().status().reason
+}
+
+#[test]
+fn a_new_machine_stays_paused() {
+    let mut rig = Rig::new("new");
+    assert_eq!(rig.turn(), Some(Turn::Rest));
+    assert_eq!(rig.state(), State::Paused);
+    assert!(rig.world.with(|w| w.calls.is_empty()));
+}
+
+#[test]
+fn one_job_takes_the_steps_in_order() {
+    let mut rig = resumed("order");
+    rig.until_state(State::Accepting);
+    let calls = rig.world.with(|w| std::mem::take(&mut w.calls));
+    assert_eq!(
+        calls,
+        [
+            "list",
+            "repository",
+            "start",
+            "register",
+            "probe",
+            "inspect",
+            "probe",
+            "open"
+        ]
+    );
+    let status = rig.service().status();
+    assert_eq!(status.admission, Admission::Open);
+    assert_eq!(status.work_number, Some(1));
+
+    rig.world.with(|w| w.queued = 1);
+    rig.until_state(State::Busy);
+    rig.world.with(|w| w.calls.clear());
+    rig.world.finish();
+    rig.until("next number", |rig| {
+        rig.world
+            .with(|w| w.saved.work().is_some_and(|w| w.number == 2))
+    });
+    let calls = rig.world.with(|w| w.calls.clone());
+    assert_eq!(
+        calls,
+        ["probe", "inspect", "list", "clean", "list", "repository"]
+    );
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+}
+
+#[test]
+fn the_acceptance_label_appears_only_after_the_runner_is_online() {
+    let mut rig = resumed("label");
+    rig.world.with(|w| w.never_online = true);
+    rig.until("registered", |rig| rig.world.count("register") == 1);
+    for _ in 0..10 {
+        rig.turn();
+        assert_eq!(rig.world.count("open"), 0);
+        assert_eq!(rig.service().status().admission, Admission::Closed);
+    }
+    // It never appears, so the attempt ends and counts.
+    rig.until("released", |rig| rig.world.with(|w| w.saved.failures) == 1);
+    assert!(rig.world.is_empty());
+}
+
+#[test]
+fn a_pause_at_any_step_ends_empty_and_never_interrupts_a_job() {
+    for turns in 0..40 {
+        let mut rig = resumed("pause");
+        rig.world.with(|w| w.queued = 1);
+        for _ in 0..turns {
+            rig.turn();
+        }
+        let busy = rig.world.with(|w| w.runners.values().any(|r| r.busy));
+        rig.command(Command::Pause);
+        if busy {
+            for _ in 0..50 {
+                rig.turn();
+            }
+            assert_eq!(rig.state(), State::Draining);
+            let status = rig.service().status();
+            assert!(status.occupied);
+            assert_eq!(status.admission, Admission::Closed);
+            assert_eq!(rig.world.count("remove"), 0);
+            rig.world.finish();
+        }
+        rig.until_state(State::Paused);
+        assert!(rig.world.is_empty(), "after {turns} turns");
+        assert_eq!(rig.world.with(|w| w.served), u32::from(busy));
+        assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+        assert_eq!(rig.turn(), Some(Turn::Rest));
+    }
+}
+
+#[test]
+fn a_job_assigned_during_the_removal_finishes() {
+    let mut rig = resumed("late");
+    rig.until_state(State::Accepting);
+    rig.command(Command::Pause);
+    rig.world.with(|w| w.assign_late = true);
+    rig.until("refused", |rig| rig.world.count("remove") == 1);
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert_eq!(rig.state(), State::Draining);
+    assert_eq!(rig.world.count("remove"), 1);
+    rig.world.finish();
+    rig.until_state(State::Paused);
+    assert_eq!(rig.world.with(|w| w.served), 1);
+}
+
+#[test]
+fn a_resume_while_draining_registers_again_after_the_old_runner_is_gone() {
+    let mut rig = resumed("undo");
+    rig.until_state(State::Accepting);
+    rig.command(Command::Pause);
+    rig.turn();
+    rig.command(Command::Resume);
+    assert_eq!(rig.state(), State::Draining);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.service().status().work_number, Some(2));
+}
+
+#[test]
+fn a_profile_change_waits_for_the_old_worker_and_registration() {
+    for (from, to) in [(native(), guest()), (guest(), native())] {
+        let mut rig = Rig::new("switch");
+        rig.command(Command::Switch(from.clone()));
+        rig.command(Command::Resume);
+        rig.world.with(|w| w.queued = 1);
+        rig.until_state(State::Busy);
+        rig.command(Command::Switch(to.clone()));
+        for _ in 0..50 {
+            rig.turn();
+        }
+        assert_eq!(rig.world.count("register"), 1);
+        assert_eq!(rig.world.with(|w| w.saved.profile.clone()), from);
+        rig.world.finish();
+        // The world refuses a start while anything of the old worker remains.
+        rig.until_state(State::Accepting);
+        rig.world.with(|w| {
+            assert_eq!(w.saved.profile, to);
+            assert_eq!(w.saved.next_profile, None);
+            assert!(w.runners.values().all(|r| r.repository == to.repository()));
+        });
+    }
+}
+
+#[test]
+fn a_surviving_worker_blocks_every_other_use_of_the_slot() {
+    let other_repository = Profile::new(
+        "win-2",
+        8,
+        runnerlanes_guard::Destination::Native,
+        "b",
+        "b-open",
+    )
+    .unwrap();
+    let same_repository_guest = Profile::new(
+        "wsl-2",
+        7,
+        runnerlanes_guard::Destination::Guest,
+        "c",
+        "c-open",
+    )
+    .unwrap();
+    for to in [other_repository, same_repository_guest, guest()] {
+        let mut rig = resumed("survivor");
+        rig.world.with(|w| w.queued = 1);
+        rig.until_state(State::Busy);
+        // Only the supervisor ends. Its lock is free, the slot is not.
+        rig.restart();
+        rig.command(Command::Switch(to));
+        for _ in 0..100 {
+            rig.turn();
+        }
+        assert!(rig.service().status().occupied);
+        assert_eq!(rig.world.count("start"), 1);
+        assert_eq!(rig.world.count("remove"), 0);
+        rig.world.finish();
+        rig.until_state(State::Accepting);
+        assert_eq!(rig.world.count("start"), 2);
+    }
+}
+
+#[test]
+fn a_restart_keeps_an_idle_runner() {
+    let mut rig = resumed("adopt");
+    rig.until_state(State::Accepting);
+    rig.restart();
+    // GitHub has not confirmed anything to this process yet.
+    assert_eq!(rig.service().status().admission, Admission::Unknown);
+    for _ in 0..10 {
+        rig.turn();
+    }
+    assert_eq!(rig.service().status().admission, Admission::Open);
+    assert_eq!(rig.world.count("register"), 1);
+}
+
+#[test]
+fn a_machine_restart_retires_the_registration_first() {
+    let mut rig = resumed("reboot");
+    rig.until_state(State::Accepting);
+    rig.world.reboot();
+    rig.restart();
+    rig.until("next", |rig| rig.world.count("start") == 2);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.world.count("remove"), 1);
+}
+
+#[test]
+fn a_repository_that_is_not_private_or_not_listed_never_starts_anything() {
+    type Change = fn(&mut Facts);
+    let cases: [(&str, Change); 5] = [
+        ("public", |w| w.visibility = Some("public")),
+        ("internal", |w| w.visibility = Some("internal")),
+        ("unknown", |w| w.visibility = None),
+        ("other repository", |w| w.answered_id = Some(8)),
+        ("other origin", |w| w.origin = "https://other.example.test"),
+    ];
+    for (name, change) in cases {
+        let mut rig = resumed("refused");
+        rig.world.with(change);
+        rig.until_state(State::Blocked);
+        assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused), "{name}");
+        assert_eq!(rig.world.count("start") + rig.world.count("register"), 0);
+    }
+    // The check is repeated before every registration.
+    let mut rig = resumed("turned-public");
+    rig.world.with(|w| w.queued = 1);
+    rig.until_state(State::Busy);
+    rig.world.with(|w| w.visibility = Some("public"));
+    rig.world.finish();
+    rig.until_state(State::Blocked);
+    assert_eq!(rig.world.count("register"), 1);
+}
+
+#[test]
+fn an_unknown_registration_with_the_slots_name_is_left_alone() {
+    let mut rig = Rig::new("stranger");
+    rig.world.stranger(900, "rl-slot-a-7", 7);
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::UnknownRegistration));
+    rig.restart();
+    assert_eq!(rig.turn(), Some(Turn::Rest));
+    assert_eq!(rig.world.with(|w| w.runners.len()), 1);
+    assert_eq!(rig.world.count("start") + rig.world.count("remove"), 0);
+
+    // An operator removed it.
+    rig.world.with(|w| w.runners.clear());
+    rig.command(Command::Resume);
+    rig.until_state(State::Accepting);
+}
+
+#[test]
+fn other_runners_of_the_repository_do_not_matter() {
+    let mut rig = Rig::new("others");
+    let names = ["rl-slot-a-", "rl-slot-a-b-1", "rl-slot-1", "x-rl-slot-a-1"];
+    for (id, name) in (900..).zip(names) {
+        rig.world.stranger(id, name, 7);
+    }
+    rig.command(Command::Resume);
+    rig.until_state(State::Accepting);
+    rig.command(Command::Pause);
+    rig.until_state(State::Paused);
+    assert_eq!(rig.world.with(|w| w.runners.len()), names.len());
+}
+
+#[test]
+fn another_registration_under_the_recorded_name_is_not_removed() {
+    let mut rig = resumed("replaced");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.runners.clear());
+    rig.world.stranger(900, "rl-slot-a-1", 7);
+    rig.world.reboot();
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RegistrationMismatch));
+    for _ in 0..20 {
+        rig.turn();
+    }
+    // A retry looks again and comes to the same result.
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RegistrationMismatch));
+    assert_eq!(rig.world.count("remove"), 0);
+    assert!(rig.world.with(|w| w.runners.contains_key(&900)));
+}
+
+#[test]
+fn an_unprovable_worker_closes_admission_and_nothing_else() {
+    let mut rig = resumed("unprovable");
+    rig.until_state(State::Accepting);
+    rig.restart();
+    rig.world.with(|w| w.liveness = Some(Liveness::Unknown));
+    rig.until("label removed", |rig| rig.world.count("close") == 1);
+    assert_eq!(rig.state(), State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::UnknownWorker));
+    assert_eq!(rig.turn(), Some(Turn::Rest));
+    let status = rig.service().status();
+    assert!(status.occupied);
+    assert_eq!(status.admission, Admission::Closed);
+
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(rig.world.count("remove") + rig.world.count("clean"), 0);
+    assert_eq!(rig.world.count("start"), 1);
+
+    // The evidence is back.
+    rig.world.with(|w| w.liveness = None);
+    rig.command(Command::Resume);
+    rig.until_state(State::Accepting);
+}
+
+#[test]
+fn an_existing_work_area_is_not_touched() {
+    let mut rig = Rig::new("area");
+    rig.world.with(|w| w.areas.insert(1));
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::WorkAreaExists));
+    assert!(!rig.service().status().occupied);
+    assert_eq!(rig.world.count("clean") + rig.world.count("register"), 0);
+    rig.command(Command::Resume);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.service().status().work_number, Some(2));
+    assert!(rig.world.with(|w| w.areas.contains(&1)));
+}
+
+#[test]
+fn failed_attempts_wait_longer_and_then_block() {
+    type Change = fn(&mut Facts);
+    let cases: [(&str, Change); 4] = [
+        ("exit", |w| w.exits_early = true),
+        ("pipe", |w| w.broken_pipe = true),
+        ("name", |w| {
+            w.register = vec![RegisterError::NameTaken; 5].into()
+        }),
+        ("start", |w| w.start = vec![StartError::Failed; 5].into()),
+    ];
+    for (name, change) in cases {
+        let mut rig = resumed("budget");
+        rig.world.with(change);
+        let mut waits = Vec::new();
+        for failures in 1..=5 {
+            rig.until("failure", |rig| {
+                rig.world.with(|w| w.saved.failures) == failures
+            });
+            if failures < 5 {
+                assert_eq!(rig.state(), State::Waiting);
+                // A restart does not forget the budget or shorten the wait.
+                rig.restart();
+                match rig.turn() {
+                    Some(Turn::Wait(time)) => waits.push(time),
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(waits, [5, 10, 20, 40].map(secs), "{name}");
+        assert_eq!(rig.state(), State::Blocked);
+        assert_eq!(reason(&mut rig), Some(Reason::TooManyFailures));
+        assert_eq!(rig.world.with(|w| w.saved.next_number), 6);
+        assert!(rig.world.is_empty(), "{name}");
+        rig.world
+            .with(|w| (w.exits_early, w.broken_pipe) = (false, false));
+        rig.command(Command::Resume);
+        rig.until_state(State::Accepting);
+    }
+}
+
+#[test]
+fn short_jobs_that_were_never_seen_busy_do_not_use_the_budget() {
+    let mut rig = resumed("short");
+    for served in 1..=10 {
+        rig.until_state(State::Accepting);
+        rig.world.with(|w| w.queued = 1);
+        rig.world.assign();
+        rig.world.finish();
+        assert_eq!(rig.world.with(|w| w.served), served);
+        rig.until("released", |rig| {
+            !rig.service.as_ref().unwrap().status().occupied
+        });
+        assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+    }
+}
+
+#[test]
+fn a_requested_wait_is_longer_than_the_usual_one() {
+    let mut rig = resumed("limited");
+    let error = RegisterError::NotCreated {
+        retry_after: Some(secs(900)),
+    };
+    rig.world.with(|w| w.register.push_back(error));
+    rig.until_state(State::Waiting);
+    match rig.turn() {
+        Some(Turn::Wait(time)) => assert!(time > secs(800), "{time:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_lost_answer_keeps_the_slot_until_the_name_is_gone() {
+    // The registration was created, and its ID is unknown.
+    let mut rig = resumed("lost");
+    rig.world.with(|w| w.lose_answer = true);
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::UnconfirmedRegistration)
+    });
+    assert!(rig.service().status().occupied);
+    assert!(rig.world.with(|w| w.processes[&1]) == Process::Gone);
+    // An incomplete listing proves nothing.
+    rig.world.with(|w| {
+        w.runners.clear();
+        w.listing_fails = true;
+    });
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert!(rig.service().status().occupied);
+    rig.world.with(|w| w.listing_fails = false);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.world.count("remove"), 0);
+    assert_eq!(rig.service().status().work_number, Some(2));
+}
+
+#[test]
+fn not_found_alone_does_not_free_the_slot() {
+    let mut rig = resumed("hidden");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.hidden = true);
+    rig.world.reboot();
+    rig.restart();
+    for _ in 0..50 {
+        rig.turn();
+    }
+    // The listing still has the runner.
+    assert_eq!(rig.state(), State::Retiring);
+    assert!(rig.service().status().occupied);
+    assert_eq!(rig.world.count("start"), 1);
+}
+
+#[test]
+fn an_accepted_removal_does_not_free_the_slot() {
+    let mut rig = resumed("accepted");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.delay_removal = true);
+    rig.world.reboot();
+    rig.until("removal", |rig| rig.world.count("remove") == 1);
+    let before = rig.world.with(|w| w.now);
+    rig.until("repeated", |rig| rig.world.count("remove") == 4);
+    // It is repeated at the usual pace and not in a tight loop.
+    assert!(rig.world.with(|w| w.now) >= before + secs(15));
+    assert!(rig.service().status().occupied);
+    assert_eq!(rig.world.count("start"), 1);
+    rig.world.with(|w| w.delay_removal = false);
+    rig.until("next", |rig| rig.world.count("start") == 2);
+}
+
+#[test]
+fn an_outage_neither_frees_the_slot_nor_confirms_a_pause() {
+    let mut rig = resumed("outage");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.offline = true);
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::GitHubUnavailable)
+    });
+    assert_eq!(rig.service().status().admission, Admission::Unknown);
+    rig.command(Command::Pause);
+    for _ in 0..200 {
+        rig.turn();
+    }
+    let status = rig.service().status();
+    assert_eq!(status.state, State::Draining);
+    assert_eq!(status.admission, Admission::Unknown);
+    rig.world.with(|w| w.offline = false);
+    rig.until_state(State::Paused);
+    assert!(rig.world.is_empty());
+}
+
+#[test]
+fn an_outage_before_a_registration_waits_without_using_the_budget() {
+    let mut rig = resumed("offline");
+    rig.world.with(|w| w.offline = true);
+    let mut waits = Vec::new();
+    while waits.len() < 9 {
+        if let Some(Turn::Wait(time)) = rig.turn() {
+            waits.push(time.as_secs());
+        }
+    }
+    assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+    assert_eq!(rig.world.count("start"), 0);
+    rig.world.with(|w| w.offline = false);
+    rig.until_state(State::Accepting);
+}
+
+#[test]
+fn conditions_that_end_by_themselves_are_reported_and_keep_the_slot() {
+    // The registration is gone, and the worker does not exit.
+    let mut rig = resumed("lingers");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.runners.clear());
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::WorkerLingers)
+    });
+    assert!(rig.service().status().occupied);
+    rig.world.reboot();
+    rig.until("next", |rig| rig.world.count("start") == 2);
+
+    // A launcher without a configuration does not exit.
+    let mut rig = resumed("launcher");
+    rig.world.with(|w| {
+        w.exit_time = DAY;
+        w.register.push_back(RegisterError::NameTaken);
+    });
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::WorkerLingers)
+    });
+    let status = rig.service().status();
+    assert_eq!((status.state, status.occupied), (State::Retiring, true));
+    assert_eq!(rig.world.count("clean") + rig.world.count("list"), 1);
+    rig.world.with(|w| w.exit_time = Duration::ZERO);
+    rig.world.reboot();
+    rig.until_state(State::Accepting);
+
+    // The worker is gone, and GitHub still reports its job.
+    let mut rig = resumed("still-busy");
+    rig.world.with(|w| w.queued = 1);
+    rig.until_state(State::Busy);
+    rig.world.reboot();
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::RegistrationBusy)
+    });
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert_eq!(rig.world.count("remove"), 0);
+    rig.world.with(|w| w.runners.clear());
+    rig.until("next", |rig| rig.world.count("start") == 2);
+
+    // The work area cannot be deleted.
+    let mut rig = resumed("dirty");
+    rig.until_state(State::Accepting);
+    rig.world.with(|w| w.clean_fails = true);
+    rig.command(Command::Pause);
+    rig.until("noticed", |rig| {
+        let status = rig.service.as_ref().unwrap().status();
+        status.reason == Some(Reason::CleanupFailed)
+    });
+    assert!(rig.service().status().occupied);
+    rig.world.with(|w| w.clean_fails = false);
+    rig.until_state(State::Paused);
+}
+
+#[test]
+fn nothing_happens_while_the_record_cannot_be_saved() {
+    let mut rig = resumed("disk");
+    rig.until("started", |rig| rig.world.count("start") == 1);
+    let calls = rig.world.with(|w| {
+        w.save_fails = true;
+        w.calls.len()
+    });
+    // At most the action that was already saved runs.
+    for _ in 0..10 {
+        let _ = rig.service().turn();
+    }
+    assert_eq!(rig.service().turn(), Err(DiskFull));
+    assert!(rig.world.with(|w| w.calls.len()) <= calls + 1);
+    rig.world.with(|w| w.save_fails = false);
+    rig.until_state(State::Accepting);
+}
+
+#[test]
+fn a_late_retry_of_a_save_does_not_register_with_an_old_answer() {
+    let mut rig = resumed("old-answer");
+    rig.turn();
+    rig.world.with(|w| w.save_fails = true);
+    assert_eq!(rig.service().turn(), Err(DiskFull));
+    assert_eq!(rig.world.count("repository"), 1);
+    rig.world.with(|w| {
+        w.save_fails = false;
+        w.visibility = Some("public");
+    });
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert_eq!(rig.world.count("start"), 0);
+}
+
+#[test]
+fn the_loop_follows_commands_and_ends_with_its_senders() {
+    let mut rig = Rig::new("loop");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(Command::Resume).unwrap();
+    sender.send(Command::Switch(guest())).unwrap();
+    sender.send(Command::Pause).unwrap();
+    let waiting = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(sender);
+    });
+    rig.service().serve(&receiver).unwrap();
+    waiting.join().unwrap();
+    rig.world.with(|w| {
+        assert!(w.saved.paused);
+        assert_eq!(w.saved.profile, guest());
+    });
+}
+
+#[test]
+fn profiles_and_slots_refuse_unsafe_text() {
+    use runnerlanes_guard::Destination::Native;
+    let profile =
+        |name, id, purpose, acceptance| Profile::new(name, id, Native, purpose, acceptance);
+    assert_eq!(profile("", 7, "a", "b"), Err(Invalid::ProfileName));
+    assert_eq!(profile("a,b", 7, "a", "b"), Err(Invalid::ProfileName));
+    assert_eq!(profile("p", 0, "a", "b"), Err(Invalid::Repository));
+    assert_eq!(profile("p", 7, "a\n", "b"), Err(Invalid::Label));
+    assert_eq!(profile("p", 7, "a", ""), Err(Invalid::Label));
+    assert_eq!(profile("p", 7, "Open", "open"), Err(Invalid::EqualLabels));
+    for slot in ["", "Slot", "a b", "a=b", &"a".repeat(41)] {
+        assert_eq!(Record::first(slot, native()), Err(Invalid::Slot));
+    }
+    for id in ["", "a b", "a\nb", &"a".repeat(201)] {
+        assert_eq!(WorkerId::new(id), None);
+    }
+}

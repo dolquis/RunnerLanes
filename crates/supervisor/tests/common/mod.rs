@@ -1,0 +1,639 @@
+//! A synthetic GitHub, machine, disk and clock for one slot.
+//!
+//! Every port call and every save passes two points, before and after its
+//! effect. A test can crash the supervisor at any of them. The world itself
+//! checks the rules that must hold at all times.
+#![allow(dead_code)]
+
+use runnerlanes_guard::handoff::JitConfig;
+use runnerlanes_guard::trust::{AllowedRepository, Eligible, Policy};
+use runnerlanes_guard::Destination;
+use runnerlanes_supervisor::lock::SupervisorLock;
+use runnerlanes_supervisor::ports::*;
+use runnerlanes_supervisor::service::{Command, Ports, Service, Turn};
+use runnerlanes_supervisor::state::{Profile, Record, State, Work, WorkerId};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+pub const ORIGIN: &str = "https://api.example.test";
+pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+pub fn native() -> Profile {
+    Profile::new("win", 7, Destination::Native, "pc-win", "pc-win-open").unwrap()
+}
+
+/// The guest on the same machine, for another repository.
+pub fn guest() -> Profile {
+    Profile::new("wsl", 8, Destination::Guest, "pc-wsl", "pc-wsl-open").unwrap()
+}
+
+pub struct Registration {
+    pub name: String,
+    pub repository: u64,
+    pub labels: BTreeSet<String>,
+    pub online: bool,
+    pub busy: bool,
+    created: Duration,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Process {
+    Waiting,
+    Running,
+    Gone,
+}
+
+pub struct Facts {
+    pub now: Duration,
+    pub saved: Record,
+    pub runners: BTreeMap<u64, Registration>,
+    pub processes: BTreeMap<u64, Process>,
+    pub areas: BTreeSet<u64>,
+    pub calls: Vec<String>,
+    /// Jobs that wait for a runner with both labels.
+    pub queued: u32,
+    pub served: u32,
+    /// Registrations that the supervisor asked GitHub to create.
+    mine: BTreeSet<u64>,
+    next_id: u64,
+    points: usize,
+    pub crash_at: Option<usize>,
+
+    pub visibility: Option<&'static str>,
+    pub origin: &'static str,
+    pub answered_id: Option<u64>,
+    /// Every GitHub call fails.
+    pub offline: bool,
+    pub listing_fails: bool,
+    /// Inspecting answers "not found" for everything, as after lost access.
+    pub hidden: bool,
+    pub register: VecDeque<RegisterError>,
+    /// An uncertain answer, although the registration was created.
+    pub lose_answer: bool,
+    /// Accept a removal without performing it yet.
+    pub delay_removal: bool,
+    /// Assign a job between the inspection and the removal.
+    pub assign_late: bool,
+    pub start: VecDeque<StartError>,
+    /// Runners exit at once without a job.
+    pub exits_early: bool,
+    pub never_online: bool,
+    pub broken_pipe: bool,
+    pub liveness: Option<Liveness>,
+    pub clean_fails: bool,
+    pub save_fails: bool,
+    /// Processes take this long to end.
+    pub exit_time: Duration,
+    ending: BTreeMap<u64, Duration>,
+}
+
+impl Facts {
+    fn end(&mut self, number: u64) {
+        self.ending.insert(number, self.now + self.exit_time);
+        self.end_due();
+    }
+
+    fn end_due(&mut self) {
+        let due: Vec<u64> = self
+            .ending
+            .iter()
+            .filter_map(|(number, time)| (*time <= self.now).then_some(*number))
+            .collect();
+        for number in due {
+            self.ending.remove(&number);
+            self.processes.insert(number, Process::Gone);
+        }
+    }
+
+    /// Crash points passed so far.
+    pub fn points(&self) -> usize {
+        self.points
+    }
+}
+
+#[derive(Clone)]
+pub struct World(pub Rc<RefCell<Facts>>);
+
+/// The payload of a simulated crash.
+struct Crash;
+
+impl World {
+    pub fn new() -> Self {
+        Self(Rc::new(RefCell::new(Facts {
+            now: Duration::ZERO,
+            saved: Record::first("slot-a", native()).unwrap(),
+            runners: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            areas: BTreeSet::new(),
+            calls: Vec::new(),
+            queued: 0,
+            served: 0,
+            mine: BTreeSet::new(),
+            next_id: 101,
+            points: 0,
+            crash_at: None,
+            visibility: Some("private"),
+            origin: ORIGIN,
+            answered_id: None,
+            offline: false,
+            listing_fails: false,
+            hidden: false,
+            register: VecDeque::new(),
+            lose_answer: false,
+            delay_removal: false,
+            assign_late: false,
+            start: VecDeque::new(),
+            exits_early: false,
+            never_online: false,
+            broken_pipe: false,
+            liveness: None,
+            clean_fails: false,
+            save_fails: false,
+            exit_time: Duration::ZERO,
+            ending: BTreeMap::new(),
+        })))
+    }
+
+    pub fn with<T>(&self, change: impl FnOnce(&mut Facts) -> T) -> T {
+        change(&mut self.0.borrow_mut())
+    }
+
+    fn point(&self) {
+        let crash = self.with(|w| {
+            w.points += 1;
+            w.crash_at == Some(w.points)
+        });
+        if crash {
+            // Unlike a panic, this prints nothing.
+            resume_unwind(Box::new(Crash));
+        }
+    }
+
+    fn call<T>(&self, name: &str, effect: impl FnOnce(&mut Facts) -> T) -> T {
+        self.point();
+        let result = self.with(|w| {
+            w.calls.push(name.to_owned());
+            effect(w)
+        });
+        self.point();
+        result
+    }
+
+    fn github<T>(
+        &self,
+        name: &str,
+        effect: impl FnOnce(&mut Facts) -> T,
+    ) -> Result<T, Unavailable> {
+        self.call(name, |w| {
+            let down = w.offline || (w.listing_fails && name == "list");
+            (!down)
+                .then(|| effect(w))
+                .ok_or(Unavailable { retry_after: None })
+        })
+    }
+
+    /// Add a registration that the supervisor does not know.
+    pub fn stranger(&self, id: u64, name: &str, repository: u64) {
+        self.with(|w| {
+            let created = w.now;
+            w.runners.insert(
+                id,
+                Registration {
+                    name: name.into(),
+                    repository,
+                    labels: BTreeSet::new(),
+                    online: true,
+                    busy: false,
+                    created,
+                },
+            );
+        });
+    }
+
+    /// Let GitHub assign waiting jobs and remove abandoned registrations.
+    pub fn assign(&self) {
+        self.with(|w| {
+            w.end_due();
+            let now = w.now;
+            for runner in w.runners.values_mut() {
+                let open = runner.labels.len() == 2 && runner.online && !runner.busy;
+                if open && w.queued > 0 {
+                    runner.busy = true;
+                    w.queued -= 1;
+                }
+            }
+            w.runners
+                .retain(|_, r| r.online || r.busy || now < r.created + DAY);
+        });
+    }
+
+    /// Finish the running job. The runner exits and GitHub removes it.
+    pub fn finish(&self) {
+        self.with(|w| {
+            let busy: Vec<u64> = w
+                .runners
+                .iter()
+                .filter_map(|(id, r)| r.busy.then_some(*id))
+                .collect();
+            for id in busy {
+                let number = number(&w.runners.remove(&id).unwrap().name);
+                w.end(number);
+                w.served += 1;
+            }
+        });
+    }
+
+    /// End every process, as a restart of the machine does.
+    pub fn reboot(&self) {
+        self.with(|w| {
+            w.ending.clear();
+            for process in w.processes.values_mut() {
+                *process = Process::Gone;
+            }
+            for runner in w.runners.values_mut() {
+                runner.online = false;
+            }
+        });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.with(|w| {
+            w.runners.is_empty()
+                && w.areas.is_empty()
+                && w.processes.values().all(|p| *p == Process::Gone)
+        })
+    }
+
+    pub fn count(&self, name: &str) -> usize {
+        self.with(|w| w.calls.iter().filter(|call| *call == name).count())
+    }
+}
+
+fn number(runner: &str) -> u64 {
+    runner.rsplit('-').next().unwrap().parse().unwrap()
+}
+
+fn view(id: u64, registration: &Registration) -> Runner {
+    Runner {
+        id,
+        name: registration.name.clone(),
+        online: registration.online,
+        busy: registration.busy,
+    }
+}
+
+fn jit() -> JitConfig {
+    JitConfig::new(&format!("eyAg{}", "A".repeat(32))).unwrap()
+}
+
+impl Registrar for World {
+    fn repository(&mut self, repository: u64) -> Result<Repository, Unavailable> {
+        self.github("repository", |w| Repository {
+            api_origin: w.origin.into(),
+            id: Some(w.answered_id.unwrap_or(repository)),
+            visibility: w.visibility.map(Into::into),
+        })
+    }
+
+    fn register(
+        &mut self,
+        work: &Work,
+        eligible: &Eligible<'_>,
+    ) -> Result<(u64, JitConfig), RegisterError> {
+        assert_eq!(eligible.repository(), work.profile.repository());
+        self.call("register", |w| {
+            if w.offline {
+                return Err(RegisterError::Uncertain);
+            }
+            if let Some(error) = w.register.pop_front() {
+                return Err(error);
+            }
+            assert!(
+                w.runners.keys().all(|id| !w.mine.contains(id)),
+                "a second registration for the slot"
+            );
+            let id = w.next_id;
+            w.next_id += 1;
+            w.mine.insert(id);
+            w.runners.insert(
+                id,
+                Registration {
+                    name: work.runner_name.clone(),
+                    repository: work.profile.repository(),
+                    labels: BTreeSet::from([work.profile.purpose().to_owned()]),
+                    online: false,
+                    busy: false,
+                    created: w.now,
+                },
+            );
+            if std::mem::take(&mut w.lose_answer) {
+                return Err(RegisterError::Uncertain);
+            }
+            Ok((id, jit()))
+        })
+    }
+
+    fn inspect(&mut self, repository: u64, runner: u64) -> Result<Option<Runner>, Unavailable> {
+        self.github("inspect", |w| {
+            let found = w
+                .runners
+                .get(&runner)
+                .filter(|r| r.repository == repository && !w.hidden)
+                .map(|r| view(runner, r));
+            if w.assign_late && found.as_ref().is_some_and(|r| r.online) {
+                w.assign_late = false;
+                w.runners.get_mut(&runner).unwrap().busy = true;
+            }
+            found
+        })
+    }
+
+    fn list(&mut self, repository: u64) -> Result<Vec<Runner>, Unavailable> {
+        self.github("list", |w| {
+            w.runners
+                .iter()
+                .filter(|(_, r)| r.repository == repository)
+                .map(|(id, r)| view(*id, r))
+                .collect()
+        })
+    }
+
+    fn open(&mut self, _: u64, runner: u64, label: &str) -> Result<(), Unavailable> {
+        self.github("open", |w| {
+            assert!(w.mine.contains(&runner));
+            if let Some(runner) = w.runners.get_mut(&runner) {
+                runner.labels.insert(label.into());
+            }
+        })
+    }
+
+    fn close(&mut self, _: u64, runner: u64, label: &str) -> Result<(), Unavailable> {
+        self.github("close", |w| {
+            assert!(w.mine.contains(&runner));
+            if let Some(runner) = w.runners.get_mut(&runner) {
+                runner.labels.remove(label);
+            }
+        })
+    }
+
+    fn remove(&mut self, _: u64, runner: u64) -> Result<Removal, Unavailable> {
+        self.github("remove", |w| {
+            assert!(w.mine.contains(&runner), "removed a stranger");
+            if w.runners.get(&runner).is_some_and(|r| r.busy) {
+                return Removal::Refused;
+            }
+            if w.delay_removal {
+                return Removal::Accepted;
+            }
+            if let Some(runner) = w.runners.remove(&runner) {
+                // An idle runner exits when its registration is gone.
+                w.end(number(&runner.name));
+            }
+            Removal::Accepted
+        })
+    }
+}
+
+/// The launcher's input. Dropping it starts the runner if it is complete.
+pub struct Input {
+    world: World,
+    number: u64,
+    text: Vec<u8>,
+}
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.world.with(|w| w.broken_pipe) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.world.point();
+        self.text.extend(bytes);
+        self.world.point();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        let started = JitConfig::receive(self.text.as_slice()).is_ok();
+        self.world.with(|w| {
+            let runs = started && !w.exits_early;
+            if runs {
+                w.processes.insert(self.number, Process::Running);
+            } else {
+                w.end(self.number);
+            }
+            if runs && !w.never_online {
+                let mut runners = w.runners.values_mut();
+                if let Some(runner) = runners.find(|r| number(&r.name) == self.number) {
+                    runner.online = true;
+                }
+            }
+        });
+    }
+}
+
+impl WorkerHost for World {
+    type Input = Input;
+
+    fn start(
+        &mut self,
+        work: &Work,
+        eligible: &Eligible<'_>,
+    ) -> Result<(WorkerId, Input), StartError> {
+        assert_eq!(eligible.repository(), work.profile.repository());
+        self.point();
+        let started = self.with(|w| {
+            w.calls.push("start".into());
+            if let Some(error) = w.start.pop_front() {
+                return Err(error);
+            }
+            assert!(
+                w.processes.values().all(|p| *p == Process::Gone),
+                "two workers use the slot"
+            );
+            assert!(
+                w.runners.keys().all(|id| !w.mine.contains(id)),
+                "an earlier registration remains"
+            );
+            if !w.areas.insert(work.number) {
+                return Err(StartError::AreaExists);
+            }
+            assert!(
+                w.processes.insert(work.number, Process::Waiting).is_none(),
+                "a number was used twice"
+            );
+            Ok(())
+        });
+        let input = started.map(|()| Input {
+            world: self.clone(),
+            number: work.number,
+            text: Vec::new(),
+        });
+        self.point();
+        let id = WorkerId::new(&format!("boot-1:{}", work.number)).unwrap();
+        input.map(|input| (id, input))
+    }
+
+    fn probe(&mut self, number: u64, _: Option<&WorkerId>) -> Liveness {
+        self.call("probe", |w| {
+            w.liveness.unwrap_or(match w.processes.get(&number) {
+                None | Some(Process::Gone) => Liveness::Gone,
+                Some(_) => Liveness::Alive,
+            })
+        })
+    }
+
+    fn clean(&mut self, number: u64) -> Result<(), CleanFailed> {
+        self.call("clean", |w| {
+            let process = w.processes.get(&number);
+            assert!(matches!(process, None | Some(Process::Gone)));
+            if w.clean_fails {
+                return Err(CleanFailed);
+            }
+            w.areas.remove(&number);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiskFull;
+
+impl Store for World {
+    type Error = DiskFull;
+
+    fn save(&mut self, record: &Record) -> Result<(), DiskFull> {
+        self.point();
+        self.with(|w| {
+            if w.save_fails {
+                return Err(DiskFull);
+            }
+            w.saved = record.clone();
+            Ok(())
+        })?;
+        self.point();
+        Ok(())
+    }
+}
+
+impl Clock for World {
+    fn now(&self) -> Duration {
+        self.with(|w| w.now)
+    }
+}
+
+pub type Synthetic = Service<World, World, World, World>;
+
+/// A world with a supervisor that can crash and start again.
+pub struct Rig {
+    pub world: World,
+    pub service: Option<Synthetic>,
+    path: PathBuf,
+}
+
+impl Rig {
+    pub fn new(test: &str) -> Self {
+        let name = format!("runnerlanes-{test}-{}.lock", std::process::id());
+        let mut rig = Self {
+            world: World::new(),
+            service: None,
+            path: std::env::temp_dir().join(name),
+        };
+        rig.restart();
+        rig
+    }
+
+    /// Start a supervisor from the saved record. The lock has to be free.
+    pub fn restart(&mut self) {
+        self.service = None;
+        let lock = SupervisorLock::acquire(&self.path).unwrap();
+        let allow = |id| AllowedRepository {
+            id,
+            trust_domain: "team".into(),
+        };
+        let policy = Policy::new(ORIGIN, vec![allow(7), allow(8)]).unwrap();
+        let world = || self.world.clone();
+        let ports = Ports {
+            registrar: world(),
+            host: world(),
+            store: world(),
+            clock: world(),
+        };
+        let saved = self.world.with(|w| w.saved.clone());
+        self.service = Some(Service::new(lock, policy, saved, ports));
+    }
+
+    pub fn service(&mut self) -> &mut Synthetic {
+        self.service.as_mut().unwrap()
+    }
+
+    /// Run a step. If it crashes, drop the supervisor and start a new one.
+    fn survive<T>(&mut self, step: impl FnOnce(&mut Synthetic) -> T) -> Option<T> {
+        let service = self.service.as_mut().unwrap();
+        match catch_unwind(AssertUnwindSafe(|| step(service))) {
+            Ok(result) => Some(result),
+            Err(payload) if payload.is::<Crash>() => {
+                self.restart();
+                None
+            }
+            Err(payload) => resume_unwind(payload),
+        }
+    }
+
+    pub fn command(&mut self, command: Command) {
+        if let Some(result) = self.survive(|service| service.command(command)) {
+            result.unwrap();
+        }
+    }
+
+    /// One turn. Time passes only while the supervisor waits.
+    pub fn turn(&mut self) -> Option<Turn> {
+        let turn = self.survive(|service| service.turn().unwrap());
+        if let Some(Turn::Wait(time)) = turn {
+            self.world.with(|w| w.now += time);
+        }
+        self.world.assign();
+        turn
+    }
+
+    pub fn state(&self) -> State {
+        self.service.as_ref().unwrap().status().state
+    }
+
+    /// Take turns until the condition holds.
+    pub fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        for _ in 0..2000 {
+            if done(self) {
+                return;
+            }
+            self.turn();
+        }
+        let status = self.service().status();
+        panic!("never reached: {what}, {status:?}");
+    }
+
+    pub fn until_state(&mut self, state: State) {
+        self.until(&format!("{state:?}"), |rig| rig.state() == state);
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.service = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
