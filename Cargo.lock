@@ -9,3 +9,11 @@ version = "0.1.0"
 [[package]]
 name = "runnerlanes-planner"
 version = "0.1.0"
+
+[[package]]
+name = "runnerlanes-selector"
+version = "0.1.0"
+dependencies = [
+ "runnerlanes-guard",
+ "runnerlanes-planner",
+]

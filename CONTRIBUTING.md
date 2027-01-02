@@ -14,6 +14,8 @@ Add a regression test for changes to routing. Describe what happens with no elig
 
 Changes to the [guard library](docs/credential-separation.md#implemented-checks) need a refused case as well as an accepted one. Use repeated characters as synthetic secrets, and never print a value when a test fails.
 
+Changes to the [selector library](docs/selector.md) need a synthetic listing and the expected reason. Cover automatic and local-only mode, and keep the time limits under test.
+
 The [placement tests](crates/planner/tests/placement_oracle.rs) compare the planner with exhaustive search. The [simulation tests](tools/dependencies/tests/simulation.rs) exercise a test-only runner model and mock API in a separate workspace. See [dependency preparation](docs/development-tools.ja.md) before running those tests offline.
 
 For concurrent changes, agree on [path ownership and integration order](docs/parallel-development.md). Review [proposed interfaces](docs/control-plane.md) before starting an adapter.
