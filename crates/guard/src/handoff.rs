@@ -47,8 +47,9 @@ impl fmt::Debug for JobHook {
     }
 }
 
-/// The path is relative, contains `..`, is not on a local drive of Windows, or is
-/// not a `.sh` or `.ps1` file.
+/// The path is relative, contains `..`, is not a `.sh` or `.ps1` file, or does not
+/// start with a drive letter on Windows. A letter can also stand for a network
+/// drive, which this check does not find.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidHook;
 
@@ -65,7 +66,7 @@ impl JobHook {
         let supported = script
             .extension()
             .is_some_and(|extension| extension == "sh" || extension == "ps1");
-        // `Prefix` occurs only on Windows. Network and device paths are refused.
+        // `Prefix` occurs only on Windows. Only a drive letter is accepted.
         let direct = script.components().all(|part| match part {
             Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
             Component::ParentDir => false,

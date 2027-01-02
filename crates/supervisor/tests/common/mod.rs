@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub const ORIGIN: &str = "https://api.example.test";
+pub const OTHER_ORIGIN: &str = "https://other.example.test";
 pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn secs(seconds: u64) -> Duration {
@@ -73,6 +74,10 @@ pub struct Facts {
 
     pub visibility: Option<&'static str>,
     pub origin: &'static str,
+    /// Origin of the API that the adapter contacts.
+    pub contacted: &'static str,
+    /// The adapter contacts another API as soon as the launcher started.
+    pub moves_after_start: bool,
     pub answered_id: Option<u64>,
     /// Every GitHub call fails.
     pub offline: bool,
@@ -166,6 +171,8 @@ impl World {
             crash_at: None,
             visibility: Some("private"),
             origin: ORIGIN,
+            contacted: ORIGIN,
+            moves_after_start: false,
             answered_id: None,
             offline: false,
             hidden: false,
@@ -392,7 +399,7 @@ fn jit() -> JitConfig {
 
 impl Registrar for World {
     fn api_origin(&self) -> &str {
-        ORIGIN
+        self.with(|w| w.contacted)
     }
 
     fn repository(&mut self, listed: &Listed<'_>) -> Result<Repository, Unavailable> {
@@ -582,6 +589,9 @@ impl WorkerHost for World {
             w.accepted.insert(work.number);
             let identity = format!("boot-1:{}", work.number);
             w.identities.insert(work.number, identity.clone());
+            if w.moves_after_start {
+                w.contacted = OTHER_ORIGIN;
+            }
             if w.public_after_start {
                 w.visibility = Some("public");
             }
@@ -632,6 +642,10 @@ pub struct DiskFull;
 
 impl Store for World {
     type Error = DiskFull;
+
+    fn record(&self) -> Record {
+        self.with(|w| w.saved.clone())
+    }
 
     fn save(&mut self, record: &Record) -> Result<(), DiskFull> {
         assert_eq!(decode(&encode(record)).as_ref(), Ok(record));
@@ -692,8 +706,7 @@ impl Rig {
             store: world(),
             clock: world(),
         };
-        let saved = self.world.with(|w| w.saved.clone());
-        self.service = Some(Service::new(lock, policy, saved, ports));
+        self.service = Some(Service::new(lock, policy, ports));
     }
 
     pub fn service(&mut self) -> &mut Synthetic {

@@ -64,6 +64,7 @@ pub struct Repository {
 /// needed to look at a recorded runner, to list, to remove its label and to
 /// remove it, so a repository that is not private any more can be cleaned up.
 /// A registration and the acceptance label need an [`Eligible`] value as well.
+/// Both values always name the same repository.
 pub trait Registrar {
     /// Origin of the API that every call goes to. Answer without any call.
     fn api_origin(&self) -> &str;
@@ -157,8 +158,14 @@ pub struct CleanFailed;
 /// error, either the previous or the new one is readable, and never a mixture.
 /// A power failure can also undo the last successful saves, such as a pause, a
 /// profile change or a counted failure. Check the state after one.
+///
+/// A store holds one record from the start. It was read or created under the
+/// supervisor lock that the service gets.
 pub trait Store {
     type Error;
+
+    /// The record that was read, created or saved last.
+    fn record(&self) -> Record;
 
     fn save(&mut self, record: &Record) -> Result<(), Self::Error>;
 }

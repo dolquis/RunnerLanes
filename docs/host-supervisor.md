@@ -36,7 +36,7 @@ These cases stay open.
 
 A launcher exits if its input closes without a configuration. A crash before the configuration is sent therefore leaves no runner. If the answer to the request is lost, the slot waits until the launcher is gone and a complete listing does not have the name. Nothing is removed in that case, because the runner ID is unknown.
 
-After a restart or a resume, the supervisor first compares the runner ID and the name with GitHub's answer. It changes no label before both match.
+After a restart or a resume, the supervisor first compares the runner ID and the name with GitHub's answer. It changes no label before both match. The record keeps only the current reason for a block. If a mismatch was found before the label was added, and the worker cannot be identified after a resume and a restart, the reason changes to `unknown_worker`. The label is still not touched.
 
 ## Stop or change the profile
 
@@ -92,7 +92,7 @@ GitHub assigns a job after the registration, so the event and the people behind 
 
 Each platform adapter must meet these conditions. Otherwise an earlier job could disable the check for a later one.
 
-1. The management account owns the script and every directory above it. The execution account can only read them.
+1. The management account owns the script and every directory above it. The execution account can only read them. They are on a local disk. The library refuses network paths, but it cannot recognize a drive letter that stands for a network drive.
 2. Each job gets a new runner directory from a managed original. The runner reads a `.env` file there, which [overrides the launcher's variables](https://github.com/actions/runner/blob/main/src/Runner.Listener/Program.cs).
 3. The execution account cannot write its PowerShell profiles or any directory on `PATH`. The runner [starts PowerShell scripts without `-NoProfile`](https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/ScriptHandlerHelpers.cs).
 4. No process of an earlier job survives.

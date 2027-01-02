@@ -345,7 +345,7 @@ impl Drop for Directory {
 
 /// The record alone, without the right to replace it.
 fn load(file: &RecordFile, lock: &SupervisorLock, slot: &str) -> Result<Record, RecordError> {
-    file.load(lock, slot).map(|(record, _)| record)
+    file.load(lock, slot).map(|open| open.record())
 }
 
 #[test]
@@ -402,8 +402,36 @@ fn a_record_that_could_not_be_read_back_is_not_written() {
     }
     let mut open = file.initialize(&lock, &first).unwrap();
     for record in &cases {
-        assert_eq!(open.save(record), Err(RecordError::Invalid));
+        assert!(open.save(record).is_err());
         assert_eq!(load(&file, &lock, "slot-a"), Ok(first.clone()));
+    }
+}
+
+#[test]
+fn an_open_record_is_replaced_only_by_a_later_one_of_its_slot() {
+    let directory = Directory::new("later");
+    let file = RecordFile::new(directory.0.join("record"));
+    let lock = directory.lock();
+    let first = Record::first("slot-a", native()).unwrap();
+    let later = record(Phase::Idle);
+    let mut created = file.initialize(&lock, &first).unwrap();
+    assert_eq!(created.record(), first);
+    created.save(&later).unwrap();
+    assert_eq!(created.record(), later);
+
+    let mut open = file.load(&lock, "slot-a").unwrap();
+    assert_eq!(open.record(), later);
+    for open in [&mut created, &mut open] {
+        // The work numbers would start again.
+        assert_eq!(open.save(&first), Err(RecordError::Invalid));
+        let other = Record {
+            slot: "slot-b".into(),
+            ..later.clone()
+        };
+        assert_eq!(open.save(&other), Err(RecordError::OtherSlot));
+        assert_eq!(open.record(), later);
+        assert_eq!(load(&file, &lock, "slot-a"), Ok(later.clone()));
+        open.save(&later).unwrap();
     }
 }
 
@@ -415,7 +443,7 @@ fn an_open_record_keeps_the_lock() {
     let lock = directory.lock();
     let first = Record::first("slot-a", native()).unwrap();
     drop(file.initialize(&lock, &first).unwrap());
-    let (_, mut open) = file.load(&lock, "slot-a").unwrap();
+    let mut open = file.load(&lock, "slot-a").unwrap();
     drop(lock);
     let second = || SupervisorLock::acquire(&directory.0.join("lock"));
     assert!(matches!(second(), Err(LockError::Held)));

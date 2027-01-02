@@ -327,11 +327,7 @@ impl RecordFile {
 
     /// Read the record of `slot`. An error leaves the file as it is, and nothing
     /// can be saved.
-    pub fn load(
-        &self,
-        lock: &SupervisorLock,
-        slot: &str,
-    ) -> Result<(Record, OpenRecord), RecordError> {
+    pub fn load(&self, lock: &SupervisorLock, slot: &str) -> Result<OpenRecord, RecordError> {
         let file = File::open(&self.path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => RecordError::Missing,
             kind => RecordError::Io(kind),
@@ -340,7 +336,7 @@ impl RecordFile {
         if record.slot != slot {
             return Err(RecordError::OtherSlot);
         }
-        Ok((record, self.open(lock)))
+        Ok(self.open(lock, record))
     }
 
     /// Create the first record on a new machine. This is an explicit operation,
@@ -353,7 +349,7 @@ impl RecordFile {
         match fs::symlink_metadata(&self.path) {
             Ok(_) => Err(RecordError::Exists),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut open = self.open(lock);
+                let mut open = self.open(lock, record.clone());
                 open.save(record)?;
                 Ok(open)
             }
@@ -361,9 +357,10 @@ impl RecordFile {
         }
     }
 
-    fn open(&self, lock: &SupervisorLock) -> OpenRecord {
+    fn open(&self, lock: &SupervisorLock, record: Record) -> OpenRecord {
         OpenRecord {
             path: self.path.clone(),
+            record,
             _lock: lock.share(),
         }
     }
@@ -373,6 +370,7 @@ impl RecordFile {
 /// value can replace the file.
 pub struct OpenRecord {
     path: PathBuf,
+    record: Record,
     _lock: SupervisorLock,
 }
 
@@ -386,14 +384,23 @@ impl fmt::Debug for OpenRecord {
 impl Store for OpenRecord {
     type Error = RecordError;
 
+    fn record(&self) -> Record {
+        self.record.clone()
+    }
+
     // The rename swaps the complete new file in, so a crash leaves the old or
     // the new record. If only the last step on Unix fails, the new one is
     // already visible in spite of the error. A power failure can undo a rename
     // that succeeded, and with it the last pause, profile change or failure.
     // The listing and an existing work area reveal a number that is used again.
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
+        if record.slot != self.record.slot {
+            return Err(RecordError::OtherSlot);
+        }
+        // A smaller number would be used again.
+        let repeats = record.next_number < self.record.next_number;
         let text = encode(record);
-        if decode(&text).as_ref() != Ok(record) {
+        if repeats || decode(&text).as_ref() != Ok(record) {
             return Err(RecordError::Invalid);
         }
         let mut name = self.path.clone().into_os_string();
@@ -412,6 +419,8 @@ impl Store for OpenRecord {
             }
             Ok(())
         };
-        write().map_err(|error| RecordError::Io(error.kind()))
+        write().map_err(|error| RecordError::Io(error.kind()))?;
+        self.record = record.clone();
+        Ok(())
     }
 }

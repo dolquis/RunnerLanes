@@ -403,6 +403,11 @@ pub enum Admission {
     Unknown,
 }
 
+/// The claim of a worker that leaves [`Stage::Registering`] without a request.
+/// Every result of a request leaves that stage, and so does a restart. A machine
+/// that is still there has not requested anything, so there is nothing to find.
+const UNREQUESTED: Claim = Claim::None;
+
 /// What a local observer may see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -554,7 +559,11 @@ impl Machine {
             return;
         };
         let stage = match work.stage {
-            Stage::Preparing | Stage::Registering => Stage::Retiring,
+            Stage::Preparing => Stage::Retiring,
+            Stage::Registering => {
+                work.claim = UNREQUESTED;
+                Stage::Retiring
+            }
             Stage::HandedOver if self.live.undelivered => Stage::Retiring,
             Stage::HandedOver | Stage::Opening | Stage::Accepting => Stage::Closing,
             Stage::Closing | Stage::Retiring => return,
@@ -665,6 +674,8 @@ impl Machine {
                 self.answered(Action::Close, now);
                 self.live.closed = true;
                 self.live.unclosed = 0;
+                // A job could arrive until now. Look again before a removal.
+                self.live.removable = false;
                 self.live.call_at = now;
             }
             Event::Removed(Ok(removal)) => {
@@ -727,6 +738,12 @@ impl Machine {
 
     /// Nothing may be sent. Keep whatever the slot holds.
     fn unlisted(&mut self, now: Duration) {
+        if let Some(work) = self.work_mut() {
+            if work.stage == Stage::Registering {
+                work.claim = UNREQUESTED;
+                work.stage = Stage::Retiring;
+            }
+        }
         if !matches!(self.record.phase, Phase::Blocked { .. }) {
             self.block(
                 if self.live.contested {
@@ -746,7 +763,6 @@ impl Machine {
             return;
         };
         let stage = match work.stage {
-            // Nothing was requested, so there is nothing to look for.
             Stage::Registering => Stage::Retiring,
             _ => Stage::Closing,
         };
@@ -758,7 +774,7 @@ impl Machine {
             // The check before the next registration blocks the slot.
             Ok(_) => {
                 if stage == Stage::Retiring {
-                    work.claim = Claim::None;
+                    work.claim = UNREQUESTED;
                 }
                 if work.outcome == Outcome::NoJob {
                     work.outcome = Outcome::Withdrawn;

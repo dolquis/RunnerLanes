@@ -234,7 +234,7 @@ fn a_repository_that_is_not_private_or_not_listed_never_starts_anything() {
         ("internal", |w| w.visibility = Some("internal")),
         ("unknown", |w| w.visibility = None),
         ("other repository", |w| w.answered_id = Some(8)),
-        ("other origin", |w| w.origin = "https://other.example.test"),
+        ("other origin", |w| w.origin = OTHER_ORIGIN),
     ];
     for (name, change) in cases {
         let mut rig = resumed("refused");
@@ -324,6 +324,37 @@ fn nothing_is_sent_for_a_repository_that_the_policy_does_not_list() {
     assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
     assert_eq!(rig.turn(), Some(Turn::Rest));
     assert!(rig.world.with(|w| w.calls.is_empty()));
+
+    // The adapter contacts another API.
+    let mut rig = Rig::new("other-api");
+    rig.world.with(|w| w.contacted = OTHER_ORIGIN);
+    rig.command(Command::Resume);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert_eq!(rig.turn(), Some(Turn::Rest));
+    assert!(rig.world.with(|w| w.calls.is_empty()));
+
+    // It changes before the registration. The launcher ends, and only an
+    // operator continues.
+    let mut rig = resumed("moved-api");
+    rig.world.with(|w| w.moves_after_start = true);
+    rig.until_state(State::Blocked);
+    assert_eq!(reason(&mut rig), Some(Reason::RepositoryRefused));
+    assert!(rig.service().status().occupied);
+    assert_eq!(rig.world.count("register"), 0);
+    assert_eq!(rig.world.with(|w| w.processes[&1]), Process::Gone);
+    rig.world
+        .with(|w| (w.contacted, w.moves_after_start) = (ORIGIN, false));
+    rig.restart();
+    assert_eq!(rig.state(), State::Blocked);
+    // Nothing was requested, so the slot does not need an answer from GitHub.
+    rig.world.with(|w| w.offline = true);
+    rig.command(Command::Resume);
+    rig.until("returned", |rig| rig.world.is_empty(0));
+    rig.world.with(|w| w.offline = false);
+    rig.until_state(State::Accepting);
+    assert_eq!(rig.service().status().work_number, Some(2));
+    assert_eq!(rig.world.with(|w| w.areas.len()), 1);
 
     // The entry was deleted while a runner was registered.
     let mut rig = resumed("delisted");
@@ -692,6 +723,91 @@ fn an_outage_before_a_registration_waits_without_using_the_budget() {
     assert_eq!(rig.world.count("start"), 0);
     rig.world.with(|w| w.offline = false);
     rig.until_state(State::Accepting);
+}
+
+#[test]
+fn an_outage_before_the_request_does_not_hold_the_slot() {
+    let waiting = |test: &str| {
+        let mut rig = resumed(test);
+        rig.until("started", |rig| rig.world.count("start") == 1);
+        rig.world.with(|w| w.offline = true);
+        for _ in 0..10 {
+            rig.turn();
+        }
+        assert_eq!(rig.state(), State::Preparing);
+        assert_eq!(rig.world.count("register"), 0);
+        rig
+    };
+    let mut rig = waiting("outage-pause");
+    rig.command(Command::Pause);
+    rig.until_state(State::Paused);
+    assert!(rig.world.is_empty(0));
+
+    let mut rig = waiting("outage-switch");
+    rig.command(Command::Switch(guest()));
+    rig.until("switched", |rig| {
+        rig.world.with(|w| w.saved.profile.clone()) == guest()
+    });
+    assert!(rig.world.is_empty(0));
+    assert_eq!(rig.world.with(|w| w.saved.failures), 0);
+    rig.world.with(|w| w.offline = false);
+    rig.until_state(State::Accepting);
+
+    // The record alone cannot exclude a request.
+    let mut rig = waiting("outage-restart");
+    rig.restart();
+    rig.command(Command::Pause);
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert_eq!(rig.state(), State::Retiring);
+    assert!(rig.service().status().occupied);
+    rig.world.with(|w| w.offline = false);
+    rig.until_state(State::Paused);
+
+    // A request was sent, and its answer was lost.
+    let mut rig = resumed("outage-requested");
+    rig.world.with(|w| w.lose_answer = true);
+    rig.until("requested", |rig| rig.world.count("register") == 1);
+    rig.world.with(|w| w.offline = true);
+    rig.command(Command::Pause);
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert!(rig.service().status().occupied);
+    rig.world.with(|w| w.offline = false);
+    for _ in 0..50 {
+        rig.turn();
+    }
+    assert!(rig.service().status().occupied);
+    rig.world.with(|w| w.runners.clear());
+    rig.until_state(State::Paused);
+}
+
+#[test]
+fn a_job_that_arrives_before_the_label_is_gone_is_seen() {
+    for late in [false, true] {
+        let mut rig = resumed("between");
+        rig.until_state(State::Accepting);
+        rig.world.rename("someone-else");
+        rig.until_state(State::Blocked);
+        rig.world.rename("rl-slot-a-1");
+        rig.world.with(|w| {
+            w.assign_late = late;
+            w.calls.clear();
+        });
+        rig.command(Command::Resume);
+        for _ in 0..50 {
+            if rig.world.count("remove") == 0 {
+                rig.turn();
+            }
+        }
+        let calls = rig.world.with(|w| w.calls.clone());
+        let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+        assert_eq!(calls[..4], ["probe", "inspect", "close", "inspect"]);
+        assert_eq!(rig.world.count("remove"), usize::from(!late));
+        assert!(!late || rig.state() == State::Draining);
+    }
 }
 
 #[test]

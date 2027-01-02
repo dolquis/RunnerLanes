@@ -60,15 +60,10 @@ where
     S: Store,
     C: Clock,
 {
-    /// Continue from the record that was loaded under this lock. Holding the lock
-    /// does not mean that the slot is free.
-    pub fn new(
-        lock: SupervisorLock,
-        policy: Policy,
-        record: Record,
-        ports: Ports<R, H, S, C>,
-    ) -> Self {
-        let machine = Machine::restore(record, ports.clock.now());
+    /// Continue from the record in the store, which was read or created under this
+    /// lock. Holding the lock does not mean that the slot is free.
+    pub fn new(lock: SupervisorLock, policy: Policy, ports: Ports<R, H, S, C>) -> Self {
+        let machine = Machine::restore(ports.store.record(), ports.clock.now());
         Self {
             machine,
             policy,
