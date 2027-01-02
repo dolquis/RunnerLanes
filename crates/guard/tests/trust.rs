@@ -374,3 +374,147 @@ fn labels_that_could_escape_or_collide_are_refused() {
         assert!(areas(&admitted, &slot, 1).is_ok());
     }
 }
+
+fn repository_facts() -> RepositoryFacts<'static> {
+    RepositoryFacts {
+        api_origin: ORIGIN,
+        repository: Some(7),
+        visibility: Some("private"),
+    }
+}
+
+#[test]
+fn a_registration_needs_a_listed_private_repository() {
+    let policy = policy();
+    let eligible = evaluate_registration(&policy, &repository_facts()).unwrap();
+    assert_eq!(eligible.repository(), 7);
+    assert_eq!(eligible.trust_domain(), "team");
+
+    use Refusal::*;
+    type Change = fn(&mut RepositoryFacts);
+    let refused: [(Change, Refusal); 7] = [
+        (
+            |f| f.api_origin = "https://other.example.test",
+            EndpointNotAllowed,
+        ),
+        (|f| f.repository = Some(9), RepositoryNotAllowed),
+        (|f| f.repository = None, RepositoryNotAllowed),
+        (|f| f.visibility = Some("public"), NotPrivate),
+        (|f| f.visibility = Some("internal"), NotPrivate),
+        (|f| f.visibility = Some("Private"), NotPrivate),
+        (|f| f.visibility = None, NotPrivate),
+    ];
+    for (change, refusal) in refused {
+        let mut facts = repository_facts();
+        change(&mut facts);
+        let result = evaluate_registration(&policy, &facts);
+        assert_eq!(result.unwrap_err(), refusal, "{facts:?}");
+    }
+}
+
+#[test]
+fn an_assigned_job_follows_the_same_rules_as_a_request() {
+    let policy = policy();
+    let origins = [ORIGIN, "https://other.example.test"];
+    let events = ["push", "pull_request", "workflow_dispatch", "schedule", ""];
+    let ids = [Some(7), Some(8), Some(9), None];
+    let visibilities = [Some("private"), Some("internal"), Some("public"), None];
+    let kinds = [Some("User"), Some("Bot"), Some("Organization"), None];
+    let sizes = [2, 5, 4, 4, 4, 4, 4, 4];
+    let mut admitted = 0;
+    for case in 0..sizes.iter().product::<usize>() {
+        let mut rest = case;
+        let choice = sizes.map(|size| {
+            let index = rest % size;
+            rest /= size;
+            index
+        });
+        let request = Request {
+            mode: "auto",
+            api_origin: origins[choice[0]],
+            event: events[choice[1]],
+            repository: ids[choice[2]],
+            head_repository: ids[choice[3]],
+            visibility: visibilities[choice[4]],
+            author: kinds[choice[5]],
+            actor: kinds[choice[6]],
+            triggering_actor: kinds[choice[7]],
+        };
+        let job = Job {
+            api_origin: request.api_origin,
+            event: request.event,
+            repository: request.repository,
+            head_repository: request.head_repository,
+            visibility: request.visibility,
+            author: request.author,
+            actor: request.actor,
+            triggering_actor: request.triggering_actor,
+        };
+        let result = evaluate_job(&policy, &job);
+        assert_eq!(result, evaluate(&policy, &request).map(|_| ()), "{job:?}");
+        admitted += usize::from(result.is_ok());
+    }
+    // For each of the two repositories, a pull request by a person, and two
+    // other events with a person or nobody as the author.
+    assert_eq!(admitted, 2 * (1 + 2 * 2));
+}
+
+#[test]
+fn a_registration_uses_the_same_areas_as_a_request() {
+    let policy = policy();
+    let admitted = evaluate(&policy, &PUSH).unwrap();
+    let eligible = evaluate_registration(&policy, &repository_facts()).unwrap();
+    let placement = Placement {
+        slot: "slot-a",
+        destination: Guest,
+        os: Os::Linux,
+        arch: Arch::X64,
+        toolchain: "rust-1",
+    };
+    let registered = registration_areas(&eligible, &placement, 4).unwrap();
+    assert_eq!(registered, areas(&admitted, &placement, 4).unwrap());
+    let placement = Placement {
+        slot: "../a",
+        ..placement
+    };
+    let refused = registration_areas(&eligible, &placement, 4);
+    assert_eq!(refused, Err(InvalidLabel::Slot));
+}
+
+#[derive(Default)]
+struct FakeRegistrationVault(Cell<usize>);
+
+impl RegistrationVault for FakeRegistrationVault {
+    type Error = &'static str;
+
+    fn read_for_registration(&self, listed: &Listed<'_>) -> Result<Secret, Self::Error> {
+        self.0.set(self.0.get() + 1);
+        match listed.repository() {
+            7 => Ok(Secret::new("m".repeat(40)).unwrap()),
+            _ => Err("locked"),
+        }
+    }
+}
+
+#[test]
+fn a_registration_credential_is_read_only_for_a_listed_destination() {
+    let policy = policy();
+    let vault = FakeRegistrationVault::default();
+    let (listed, _) = open_registration_credential(&policy, ORIGIN, 7, &vault).unwrap();
+    assert_eq!((listed.repository(), listed.api_origin()), (7, ORIGIN));
+    assert_eq!(vault.0.get(), 1);
+    let error = open_registration_credential(&policy, ORIGIN, 8, &vault).unwrap_err();
+    assert_eq!(error, AccessError::Vault("locked"));
+
+    let vault = FakeRegistrationVault::default();
+    for (origin, repository, refusal) in [
+        (ORIGIN, 9, Refusal::RepositoryNotAllowed),
+        (ORIGIN, 0, Refusal::RepositoryNotAllowed),
+        ("https://other.example.test", 7, Refusal::EndpointNotAllowed),
+        ("", 7, Refusal::EndpointNotAllowed),
+    ] {
+        let result = open_registration_credential(&policy, origin, repository, &vault);
+        assert_eq!(result.unwrap_err(), AccessError::Refused(refusal));
+    }
+    assert_eq!(vault.0.get(), 0);
+}
