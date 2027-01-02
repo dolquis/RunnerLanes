@@ -20,9 +20,9 @@ This requires [platform-specific identity and recovery tests](credential-separat
 
 ## ADR-003. Keep development tooling outside the planner's dependency graph
 
-An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner, the guard library, the [selector library](selector.md) and the [supervisor library](host-supervisor.md). None has external dependencies. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile.
+An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner, the guard library, the [selector library](selector.md) and the [supervisor library](host-supervisor.md). None has external dependencies. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile. The [GitHub client](#adr-008-keep-the-github-client-in-its-own-workspace) is a third workspace.
 
-This creates two dependency graphs to audit. Check both and prepare the development dependencies before running offline tests. Moving a development dependency into a product target requires a separate review of the interface, supported platforms and cold-cache behavior.
+This creates three dependency graphs to audit. Check all of them and prepare the dependencies before running offline tests. Moving a development dependency into a product target requires a separate review of the interface, supported platforms and cold-cache behavior.
 
 ## ADR-004. Put trust and secrecy checks in their own library
 
@@ -57,3 +57,13 @@ The selector needs a credential that the jobs of the caller must not see. An act
 Offer a reusable workflow with its own job and rights. Each call builds the program from the revision of the workflow itself, so one commit SHA pins both. The program uses only the root workspace and the `curl` and `jq` of a fixed runner image.
 
 Every call pays for a checkout and a build. Both stay outside the time limit of the selection. A call stops without a decision if the build breaks, and a caller in automatic mode then uses hosted runners. Review the runner image before changing it, because the tools come from there.
+
+## ADR-008. Keep the GitHub client in its own workspace
+
+The supervisor needs HTTPS and JSON to register a runner. Writing either one ourselves would put our own parser and encryption setup in front of the management credential. Adding packages to the root workspace would end its offline build from a cold checkout.
+
+Put the client in [a workspace for product code](../services/github/Cargo.toml) with its own lockfile. Allow `reqwest` with its blocking client, JSON and the system's TLS library, and `serde` with `serde_json`. Leave every other feature off. The root workspace does not know this workspace. A new direct dependency needs another decision.
+
+Identify a repository by its ID and take its name from the caller. GitHub also answers requests with the ID in the path, but does not document them. The price is one more request before a listing and a removal, and a rename that stops the slot until someone corrects the name.
+
+The system's TLS library differs between platforms and follows the system's settings. On Linux, a build needs the OpenSSL headers. Real certificates are not covered by the synthetic tests.

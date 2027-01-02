@@ -1,6 +1,6 @@
 # Account separation and credential recovery
 
-This guide is for adapter authors. The [guard library](#implemented-checks) implements the offline checks. The accounts, vaults, guest arrangements and recovery steps are proposals. Nothing in the repository creates accounts, stores credentials or registers runners. The [control plane](control-plane.md) defines the principals, local protocol and admission rules. This guide adds what each principal can read on each operating system, how to check it, and how to recover after a credential is revoked.
+This guide is for adapter authors. The [guard library](#implemented-checks) implements the offline checks. The accounts, vaults, guest arrangements and recovery steps are proposals. Nothing in the repository creates accounts or stores credentials. The [GitHub client](host-supervisor.md#talk-to-github) can register runners, but no program uses it. The [control plane](control-plane.md) defines the principals, local protocol and admission rules. This guide adds what each principal can read on each operating system, how to check it, and how to recover after a credential is revoked.
 
 Account names such as `rl-manage` are synthetic. An administrator or root user on the machine can defeat every boundary below, so no job may run with those rights.
 
@@ -28,7 +28,7 @@ The official runner and the job's steps share one account. The runner writes `.r
 
 ## Implemented checks
 
-The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. The [selector library](selector.md) calls its trust module, and the program of the selector workflow does so before it reads the inventory token. The [supervisor library](host-supervisor.md) compares every destination with the policy, checks the repository before each registration and hands over the configuration. The workflow is tested with synthetic data only, and no running service uses the supervisor library yet.
+The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. The [selector library](selector.md) calls its trust module, and the program of the selector workflow does so before it reads the inventory token. The [supervisor library](host-supervisor.md) compares every destination with the policy, checks the repository before each registration and hands over the configuration. The [GitHub client](host-supervisor.md#talk-to-github) opens the supervisor's vault for each operation. The workflow and the client are tested with synthetic data only, and no running service uses the supervisor library yet.
 
 | Module | What it decides | What the caller must do |
 | --- | --- | --- |

@@ -1,4 +1,4 @@
-# Both workspaces use crates.io. Inspect every additional origin before allowing it.
+# Every workspace uses crates.io. Inspect every additional origin before allowing it.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

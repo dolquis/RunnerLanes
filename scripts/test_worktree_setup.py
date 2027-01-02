@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import worktree_setup as setup
 
+WORKSPACES = ("", "tools/dependencies", "services/github")
+
 
 class CheckoutTests(unittest.TestCase):
     def setUp(self):
@@ -136,16 +138,41 @@ class CheckoutTests(unittest.TestCase):
                     run.assert_called_once()
 
     def test_reject_shared_build(self):
-        (self.root / "Cargo.toml").touch()
-        with (
-            patch.object(
-                setup.subprocess,
-                "check_output",
-                return_value=b'{"build_directory":"../shared"}',
-            ),
-            self.assertRaises(ValueError),
-        ):
-            setup.cargo_dirs(self.root, {})
+        for workspace in WORKSPACES:
+            root = self.root / (workspace or "root").replace("/", "-")
+            manifest = root / workspace / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.touch()
+            with (
+                self.subTest(workspace=workspace),
+                patch.object(
+                    setup.subprocess,
+                    "check_output",
+                    return_value=b'{"build_directory":"../shared"}',
+                ),
+                self.assertRaises(ValueError),
+            ):
+                setup.cargo_dirs(root, {})
+
+    def test_checkout_examines_the_output_of_each_workspace(self):
+        planner = self.root / "crates/planner/Cargo.toml"
+        planner.parent.mkdir(parents=True)
+        planner.touch()
+        for workspace in WORKSPACES:
+            directory = f"{workspace}/target".lstrip("/")
+
+            def output(*args, directory=directory):
+                if "rev-parse" in args:
+                    return str(self.root)
+                return "tracked" if args[1:] == ("ls-files", "--", directory) else ""
+
+            with (
+                self.subTest(workspace=workspace),
+                patch.object(setup.Path, "cwd", return_value=self.root),
+                patch.object(setup, "output", side_effect=output),
+                self.assertRaisesRegex(ValueError, f"Tracked files in {directory}$"),
+            ):
+                setup.checkout()
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ zizmor --offline .github/workflows/ci.yml
 
 [開発用ワークスペース](../tools/dependencies/Cargo.toml) で次の表のライブラリをテスト用に宣言し、[専用のロックファイル](../tools/dependencies/Cargo.lock)で版を固定する。
 配分・保護・経路選択・枠の管理のライブラリがあるルートのワークスペースには外部依存を加えない。
+製品で使う GitHub クライアントは、[別のワークスペース](../services/github/Cargo.toml)と[専用のロックファイル](../services/github/Cargo.lock)に分ける。
 通常のオフライン検証はこれまでどおりリポジトリのルートで行える。
 
 初回の取得にはネットワークが必要になる。
@@ -42,11 +43,20 @@ cargo test --manifest-path tools/dependencies/Cargo.toml --locked --offline
 cargo clippy --manifest-path tools/dependencies/Cargo.toml --all-targets --locked --offline -- -D warnings
 ```
 
+GitHub クライアントも、初回の取得の後はオフラインで検証できる。
+テストは同じ PC で動く架空の API にだけ送信する。
+
+```sh
+cargo fetch --locked --manifest-path services/github/Cargo.toml --target x86_64-pc-windows-msvc
+cargo test --manifest-path services/github/Cargo.toml --locked --offline
+cargo clippy --manifest-path services/github/Cargo.toml --all-targets --locked --offline -- -D warnings
+```
+
 [開発用テスト](../tools/dependencies/tests/development.rs) は合成した入力で引数、JSON、停止処理、物理機の枠共有を検証する。
 HTTP リクエストは組み立てるだけで送信しない。
 Windows と macOS ではトレイの識別子も作成する。画面表示や実機の操作は別途確認する。
 
-ロックファイルの更新時は `tools/dependencies` で `cargo audit` と `cargo deny check advisories sources` を実行する。
+ロックファイルの更新時は、更新した `tools/dependencies` か `services/github` で `cargo audit` と `cargo deny check advisories sources` を実行する。
 アドバイザリの取得には通信が必要になる。
 カバレッジの準備には `rustup component add llvm-tools --toolchain stable` を使う。
 
@@ -61,7 +71,7 @@ Windows と macOS ではトレイの識別子も作成する。画面表示や�
 
 | 検査 | 確認内容 |
 | --- | --- |
-| 依存の監査 | ルートと開発用の両方で `cargo deny` を実行し、既知の問題と許可していない取得元を調べる。 |
+| 依存の監査 | ルート、開発用、GitHub クライアントの 3 か所で `cargo deny` を実行し、既知の問題と許可していない取得元を調べる。 |
 | カバレッジ | ルートのワークスペース全体で `cargo llvm-cov` の結果を集計する。数値には合否のしきい値を設けず、未通過の箇所をテスト設計に活用する。 |
 | 機密情報の検査 | [Gitleaks](https://github.com/gitleaks/gitleaks) で公開候補を調べる。検出値を伏せ、修正時もログや秘密情報を転記しない。 |
 
