@@ -13,6 +13,7 @@ mod inventory;
 mod local;
 mod session;
 mod setup;
+pub mod watch;
 
 pub use inventory::{Label, Page, Reply, Runner, Unreadable, MAX_AGE, MAX_PAGES, PAGE_SIZE};
 pub use local::MAX_COMBINATIONS;
