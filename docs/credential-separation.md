@@ -1,6 +1,6 @@
 # Account separation and credential recovery
 
-This is a proposal for adapter authors. Nothing in the repository creates accounts, stores credentials or registers runners. The [control plane](control-plane.md) defines the principals, local protocol and admission rules. This guide adds what each principal can read on each operating system, how to check it, and how to recover after a credential is revoked.
+This guide is for adapter authors. The [guard library](#implemented-checks) implements the offline checks. The accounts, vaults, guest arrangements and recovery steps are proposals. Nothing in the repository creates accounts, stores credentials or registers runners. The [control plane](control-plane.md) defines the principals, local protocol and admission rules. This guide adds what each principal can read on each operating system, how to check it, and how to recover after a credential is revoked.
 
 Account names such as `rl-manage` are synthetic. An administrator or root user on the machine can defeat every boundary below, so no job may run with those rights.
 
@@ -16,7 +16,7 @@ Account names such as `rl-manage` are synthetic. An administrator or root user o
 
 GitHub separates these rights. Listing repository runners needs the `Administration` permission at read level. Creating a just-in-time configuration, creating a registration or removal token, and deleting a runner need write level ([permission table](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)). Use two credentials. Read level still covers other administrative settings, so limit the selector's credential to the repositories it serves.
 
-GitHub [withholds Actions secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) from fork pull requests and treats Dependabot pull requests the same way. [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions) are a separate store. Never put a RunnerLanes credential there. These defaults do not replace the trust check that runs before any credential is read.
+GitHub [withholds Actions secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) from fork pull requests and treats Dependabot pull requests the same way. [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions) are a separate store. Never put a RunnerLanes credential there. These defaults do not replace the [trust check](#implemented-checks) that runs before any credential is read.
 
 ## What a job can always read
 
@@ -25,6 +25,20 @@ The official runner and the job's steps share one account. The runner writes `.r
 - Give a worker a just-in-time configuration. A registration token can register further runners [for one hour](https://docs.github.com/en/rest/actions/self-hosted-runners), so it stays with the supervisor.
 - A just-in-time runner [performs at most one job](https://docs.github.com/en/actions/reference/security/secure-use) before GitHub removes it. Reusing the machine can still expose what an earlier job left behind. Clean the work area and check for surviving processes before the next registration.
 - Hand the configuration over on standard input to a small launcher in the worker's account. The runner accepts its options through [`ACTIONS_RUNNER_INPUT_` variables](https://github.com/actions/runner/blob/main/src/Runner.Listener/CommandSettings.cs), which keeps the value out of the argument list. Set the variable only on the runner process.
+
+## Implemented checks
+
+The [guard library](../crates/guard/src/lib.rs) works on values that its caller supplies. No service calls it yet.
+
+| Module | What it decides | What the caller must do |
+| --- | --- | --- |
+| [`environment`](../crates/guard/src/environment.rs) | The worker's complete environment from named rules. Paths and account names need fixed values. A guest inherits nothing. Names that suggest a credential and values that contain a registered secret are refused | Choose the rules for each platform and supply the execution account's paths |
+| [`handoff`](../crates/guard/src/handoff.rs) | Delivery of one just-in-time configuration over standard input. Other registration material is refused | Run a launcher in the worker's account and close the stream |
+| [`secrecy`](../crates/guard/src/secrecy.rs) | Replacement of registered secrets in text and streams, and a scan that reports only the output's name and position | Register every secret, route each output through it and call `finish` when a stream ends |
+
+Redaction has limits. It finds the exact value, base64, percent-encoding and JSON escapes. It misses hexadecimal, UTF-16, line-wrapped base64, compressed, encrypted or hashed forms and most fragments. It cannot clean a memory dump. Keep free text out of replies and diagnostics, and treat redaction as a second check.
+
+The tests start real child processes with synthetic values and use buffers for IPC, logs, diagnostics and crash records. They do not cover a real pipe, service log, crash handler or vault.
 
 ## Windows
 
@@ -107,4 +121,6 @@ Documents and synthetic tests cannot settle these points. Check them on disposab
 | WSL2 | Whether the guest owner can run a distribution without an interactive logon, and the effect of each `wsl.conf` setting |
 | Lima | Actual mounts, sockets and forwarded ports in plain mode, and who can read the VM's disk on the host |
 | GitHub | Whether a running worker finishes after the management credential is revoked, and how long a removed registration can still act |
+| Handoff | Whether the runner accepts a configuration returned by GitHub through the launcher, and whether any process other than the runner can read it |
+| Outputs | Whether the service log, real IPC replies and operating system crash records stay free of a synthetic secret |
 | Peer checks | Refusal of the execution and guest accounts on the real pipe and socket |

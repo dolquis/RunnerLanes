@@ -1,6 +1,6 @@
 # Security
 
-The current prototype is an offline placement library. It needs no tokens. The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
+The current prototype consists of offline libraries for placement and for trust and secrecy checks. They need no tokens and open no credential store. The public CI runs on GitHub-hosted runners with read-only repository contents and no persisted checkout credentials.
 
 Keep public and untrusted workflows off personal machines. Restrict any future local pilot to trusted contributors and workflows in a dedicated private repository. Repository visibility alone does not establish trust. Never run pull request code in a privileged selector or expose management credentials to build steps.
 

@@ -1,6 +1,6 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md). The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md) and a [guard library](credential-separation.md#implemented-checks) that a host service could call. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 

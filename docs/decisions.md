@@ -1,6 +1,6 @@
 # Architecture decisions
 
-The [placement contract](architecture.md) describes the running library. The [control-plane specification](control-plane.md) describes proposed integrations. Decisions below limit how those integrations can be implemented.
+The [placement contract](architecture.md) describes the planner. The [control-plane specification](control-plane.md) describes proposed integrations. Decisions below limit how those integrations can be implemented.
 
 ## ADR-001. Keep placement independent of discovery and admission
 
@@ -20,6 +20,14 @@ This requires [platform-specific identity and recovery tests](credential-separat
 
 ## ADR-003. Keep development tooling outside the planner's dependency graph
 
-An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile.
+An offline build from a cold checkout should not need a desktop SDK or HTTP client. The root Cargo workspace contains the planner and the guard library. Neither has external dependencies. A [separate workspace](../tools/dependencies/Cargo.toml) owns integration experiments and its own lockfile.
 
 This creates two dependency graphs to audit. Check both and prepare the development dependencies before running offline tests. Moving a development dependency into a product target requires a separate review of the interface, supported platforms and cold-cache behavior.
+
+## ADR-004. Put trust and secrecy checks in their own library
+
+The host service will need to refuse untrusted requests, separate work areas, limit a worker's environment and redact output. Inside the planner, these rules would mix credentials with a pure calculation. Inside the development workspace, they would be test code that no product can use.
+
+Keep them in [one crate](../crates/guard/src/lib.rs) of the root workspace, with a module for each concern and no external dependency or unsafe code. The crate does not depend on the planner. It has its own small types for operating system and architecture.
+
+The standard offline checks cover both crates. The caller still has to supply verified facts, open the vault, create directories and enforce permissions. Two sets of platform types need a conversion where the service uses both.
