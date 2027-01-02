@@ -4,6 +4,7 @@
 | --- | --- |
 | Placement rules and proposed integrations | [Architecture](architecture.md) |
 | Proposed CLI, host service, authorization and recovery | [Control plane](control-plane.md) |
+| Trust checks, accounts, vaults and credential recovery | [Account separation](credential-separation.md) |
 | Rationale and trade-offs | [Architecture decisions](decisions.md) |
 | Task ownership and concurrent builds | [Parallel development](parallel-development.md) |
 | Tool and dependency selection | [開発ツールと依存の選び方](development-tools.ja.md) |

@@ -1,13 +1,13 @@
 # Proposed selector and host service
 
-This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md). The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
+This is a design for implementation and testing. The repository currently ships an [offline planner](architecture.md) and a [guard library](credential-separation.md#implemented-checks) that a host service could call. The commands, wire examples and host operations below have no production endpoint. Field names illustrate the contract and need compatibility review before release.
 
 ## Select a route
 
 The trusted workflow owns a versioned mapping from check ID to target OS, architecture, capabilities, allowed candidates, hosted fallback and priority. A pull request may supply changes to test. It cannot choose the policy, runner labels, credentials or control endpoint.
 
 1. Validate the policy before dispatch. Reject unknown versions, duplicate check IDs, undefined candidates and incompatible fallbacks. Preserve the input order and return one route and reason per check. Keep this validation separate from the planner's behavior on ambiguous host IDs.
-2. Restrict public, forked, automated dependency and untrusted events to hosted execution before resolving any management credentials. Hosted-only mode skips inventory entirely. Unknown modes fail closed.
+2. Restrict requests from public or internal repositories, forks, bots, unlisted events and unverified sources to hosted execution before resolving any management credentials. [ADR-005](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository) lists the accepted requests. Hosted-only mode skips inventory entirely. Unknown modes fail closed.
 3. In automatic mode, read a complete paginated snapshot under one deadline per batch. Filter by repository, purpose, target, eligibility, freshness, availability and acceptance state. Treat missing pages, conflicting identities, timeouts, access failures and rate limits as incomplete evidence. Do not combine a partial response with stale pages.
 4. Prefer a compatible alternative if capacity disappears before dispatch. Otherwise use the configured hosted fallback in automatic mode. A trusted local-only request must observe its bounded wait or fail visibly. It cannot override the trust policy.
 5. Expand independent checks without serial dependencies. Compare their final IDs with the expected set for the exact revision and attempt. Reject omissions, duplicate results, empty shards, unexpected skips and failures. Honor explicit cancellation. A selector failure cannot turn a required check into a success.
@@ -24,7 +24,7 @@ Only allowlisted IDs and bounded reason codes cross the workflow output boundary
 | Local observer | Read sanitized status and diagnostics | Mutation, raw environment, vault contents |
 | Authorized operator | Change acceptance, select a validated profile, request repair | Arbitrary shell commands or caller-selected destinations |
 
-For a future private pilot, check the [runner API permissions](https://docs.github.com/en/rest/actions/self-hosted-runners) for the exact endpoint and follow GitHub's [secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use). Keep policy evaluation outside untrusted checkouts. Separate registration and job execution identities and allowlist child environment keys. Scope caches and work directories by trust domain. Keep secrets out of command lines, IPC, logs and crash reports. Revoke the affected credential, stop new admission and verify ownership before replacing a stale registration.
+For a future private pilot, check the [runner API permissions](https://docs.github.com/en/rest/actions/self-hosted-runners) for the exact endpoint and follow GitHub's [secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use). Keep policy evaluation outside untrusted checkouts. Everyone who can push to an allowed private repository is trusted, so [manage its write access](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository) as part of the boundary. Separate registration and job execution identities and allowlist child environment keys. Scope caches and work directories by trust domain. Keep secrets out of command lines, IPC, logs and crash reports. Stop new admission and revoke the affected credential without making either wait for the other. Then verify ownership before replacing a stale registration. [Account separation](credential-separation.md) lists the readable data and checks for each principal, the Windows, macOS and guest arrangements, and the recovery order.
 
 ## CLI and desktop protocol
 

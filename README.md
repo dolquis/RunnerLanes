@@ -4,7 +4,7 @@
 
 **Run independent checks from one pull request across your spare computers.** RunnerLanes is an early experiment in planning GitHub Actions jobs across Windows, macOS and Linux guests, with GitHub-hosted capacity for the jobs that do not fit.
 
-**Available today** — a dependency-free Rust library and an offline example. The example uses invented hosts. It needs no credentials and does not register runners, contact GitHub, dispatch jobs or change workflows.
+**Available today** — dependency-free Rust libraries for placement and for offline trust and secrecy checks, and an offline example. The example uses invented hosts. It needs no credentials and does not register runners, contact GitHub, dispatch jobs or change workflows.
 
 ## Try one pull request
 
