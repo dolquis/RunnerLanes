@@ -4,6 +4,10 @@
 //! The caller supplies *eligible* environments, after all trust and health checks.
 //! This library never contacts GitHub, starts a runner, or reserves a machine.
 
+mod policy;
+
+pub use policy::{Check, Environment, Policy, PolicyError, ValidPolicy, POLICY_VERSION};
+
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

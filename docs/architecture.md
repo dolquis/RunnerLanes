@@ -9,6 +9,7 @@ The [planner](../crates/planner/src/lib.rs) takes an ordered list of targets and
 * A host is a physical machine with a stable ID. An empty target list means unavailable. Empty IDs or duplicates after trimming and ASCII case folding send the batch to Hosted.
 * A compatible edge requires the exact OS and architecture. The planner can reassign an earlier job to a different compatible host. Each physical host appears in at most one local result.
 * Results follow job order. `Hosted` denotes the caller's compatible fallback, not a GitHub label. Reject an invalid fallback configuration before dispatch.
+* A [policy](../crates/planner/src/policy.rs) is the trusted, versioned definition of checks, allowed candidates and hosted fallbacks. It holds no live availability. Validation returns a distinct error for an unknown version, a blank or duplicate ID, an undefined reference or an incompatible fallback. These errors are separate from the Hosted result for ambiguous physical IDs. `plan` does not read a policy yet.
 * The objective is maximum local job count in a single snapshot. This model does not predict the fastest finish or coordinate concurrent workflow runs.
 
 ## Planned integration
