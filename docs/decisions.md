@@ -16,7 +16,7 @@ A job can run arbitrary build code. A shared desktop session, inherited environm
 
 Keep management credentials in a separate OS account. Use a narrowly authorized local control endpoint and an isolated execution account. The planned UI and CLI share commands and state. Closing either client leaves supervision with the service. Public workflows run exclusively on GitHub-hosted machines.
 
-This requires platform-specific identity and recovery tests. A successful IPC call, a VM boundary or a private repository alone cannot establish isolation.
+This requires [platform-specific identity and recovery tests](credential-separation.md#what-needs-a-real-machine). A successful IPC call, a VM boundary or a private repository alone cannot establish isolation.
 
 ## ADR-003. Keep development tooling outside the planner's dependency graph
 

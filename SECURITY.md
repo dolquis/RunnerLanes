@@ -6,4 +6,4 @@ Keep public and untrusted workflows off personal machines. Restrict any future l
 
 ## Reporting a problem
 
-Please do not post sensitive details, credentials or exploitable examples in public issues. If **Report a vulnerability** is available under the repository's Security tab, use it. Otherwise, request a private contact channel in an issue without describing the vulnerability. Revoke any exposed credentials at their source.
+Please do not post sensitive details, credentials or exploitable examples in public issues. If **Report a vulnerability** is available under the repository's Security tab, use it. Otherwise, request a private contact channel in an issue without describing the vulnerability. Revoke any exposed credentials at their source. The [proposed recovery order](docs/credential-separation.md#revoke-and-recover) covers registrations that depended on them.
