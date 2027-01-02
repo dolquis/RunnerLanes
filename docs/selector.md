@@ -86,7 +86,7 @@ A variable stays outside pull requests, but GitHub keeps no history or review of
 
 The token belongs to one person. It stops working when it expires or when that person loses access. Automatic mode then uses hosted runners for every check and shows a warning with `access_denied`. To renew it, create a new token with the same limits, replace the secret, run a workflow and confirm that the warning is gone. Then delete the old token.
 
-This configuration has one machine, one check and one fallback.
+This configuration has one machine, one fallback and three checks. The last two are parts of one test suite.
 
 ```json
 {
@@ -110,7 +110,9 @@ This configuration has one machine, one check and one fallback.
       "candidates": ["pc-linux"],
       "fallback": "hosted-linux",
       "priority": 1
-    }
+    },
+    { "id": "tests-1", "target": "linux-x64", "candidates": ["pc-linux"], "fallback": "hosted-linux" },
+    { "id": "tests-2", "target": "linux-x64", "candidates": ["pc-linux"], "fallback": "hosted-linux" }
   ],
   "runs_on": {
     "pc-linux": ["self-hosted", "pc-wsl", "open"],
@@ -143,6 +145,12 @@ jobs:
       config: ${{ vars.RUNNERLANES_CONFIG }}
       inventory_token: ${{ secrets.RUNNERLANES_INVENTORY_TOKEN }}
 
+  # Always hosted, so it does not wait for the selection.
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "the check"
+
   linux:
     needs: select
     if: ${{ !cancelled() && needs.select.outputs.failure == '' && (needs.select.outputs.routes != '' || vars.RUNNERLANES_MODE == 'auto') }}
@@ -150,26 +158,52 @@ jobs:
     steps:
       - run: echo "the check"
 
-  required:
-    needs: [select, linux]
-    if: always()
-    runs-on: ubuntu-24.04
+  # One job for each part. All parts can start at the same time.
+  tests:
+    needs: select
+    if: ${{ !cancelled() && needs.select.outputs.failure == '' && (needs.select.outputs.routes != '' || vars.RUNNERLANES_MODE == 'auto') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests-1, tests-2]
+    runs-on: ${{ fromJSON(vars.RUNNERLANES_CONFIG).runs_on[fromJSON(needs.select.outputs.routes || '{"tests-1":{"id":"hosted-linux"},"tests-2":{"id":"hosted-linux"}}')[matrix.check].id] }}
+    outputs:
+      tests-1: ${{ steps.done.outputs.tests-1 }}
+      tests-2: ${{ steps.done.outputs.tests-2 }}
     steps:
       - shell: bash
         env:
-          MODE: ${{ vars.RUNNERLANES_MODE }}
-          ROUTES: ${{ needs.select.outputs.routes }}
-          FAILURE: ${{ needs.select.outputs.failure }}
-          LINUX: ${{ needs.linux.result }}
-        run: |
-          [[ -z "$FAILURE" ]]
-          [[ -n "$ROUTES" || "$MODE" == auto ]]
-          [[ "$LINUX" == success ]]
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: echo "part $((INDEX + 1)) of $TOTAL"
+      - id: done
+        shell: bash
+        env:
+          CHECK: ${{ matrix.check }}
+          TOTAL: ${{ strategy.job-total }}
+        run: echo "$CHECK=$TOTAL" >> "$GITHUB_OUTPUT"
+
+  # Waits for another check, so it is not part of the selection.
+  package:
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "the check"
+
+  required:
+    needs: [select, lint, linux, tests, package]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: dolquis/RunnerLanes/.github/actions/require@<full commit SHA>
+        with:
+          needs: ${{ toJSON(needs) }}
+          mode: ${{ vars.RUNNERLANES_MODE }}
+          checks: ${{ join(fromJSON(vars.RUNNERLANES_CONFIG).checks.*.id, ' ') }}
+          hosted: lint package
 ```
 
-Make `required` the required check. GitHub can treat a [skipped job as no obstacle to merging](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks), so the other jobs cannot take that role.
-
-Add one job for each check in the configuration, and add it to `needs` and the script of `required`. The example does not compare the two lists. If the configuration has a check without a job, `routes` names it, but nothing runs it and `required` still passes.
+The checks in the configuration are [one batch](architecture.md#how-a-batch-is-placed) that can start together, so their jobs need only `select`. Keep a job that waits for a check out of the configuration and run it on a hosted runner. In the batch, it would hold a place on a machine while it waits, and its route would be old when it starts.
 
 | Outputs of `select` | Meaning | What the caller does |
 | --- | --- | --- |
@@ -177,7 +211,34 @@ Add one job for each check in the configuration, and add it to `needs` and the s
 | `failure` | The configuration or the mode is wrong, or local-only mode found no placement. The value is a reason code | Run no check and fail `required` |
 | Neither | The selection stopped before a decision, for example because the build or the runner failed | In automatic mode, run every check on its hosted fallback. In any other mode, fail |
 
-The `select` job succeeds even if it reports a `failure`, because GitHub does not document that the outputs of a failed job arrive. Decide by the outputs, not by the job's result. A canceled run starts no replacement: `cancelled()` skips the checks, and `required` fails. `==` in an expression ignores case, so `required` compares the mode again in the shell.
+The `select` job succeeds even if it reports a `failure`, because GitHub does not document that the outputs of a failed job arrive. Decide by the outputs, not by the job's result. A canceled run starts no replacement: `cancelled()` skips the checks, and `required` fails. `==` in an expression ignores case, so `required` compares the mode again.
+
+If a check stays in the queue after the selection, follow the [recovery guide](recovery.md).
+
+### Require every check
+
+Make `required` the required check and keep its name when you change the workflow. GitHub can treat a [skipped job as no obstacle to merging](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks), so the other jobs cannot take that role. If another job is already a required check, keep it as a named job. The parts of a matrix have other names.
+
+The [action](../.github/actions/require/action.yml) compares the jobs in `needs` with the checks in the configuration. It has no credential, and it needs `bash` and `jq` on the runner. Pin it to the same commit as the workflow.
+
+| What happened | `required` |
+| --- | --- |
+| Every check and every job in `hosted` succeeded once | Passes |
+| A check failed, timed out or was canceled | Fails |
+| A check was skipped | Fails, unless `unneeded` names it |
+| The configuration has a check that no job covers, or a job covers a check that is not in the configuration | Fails |
+| A split has no part, lacks one, repeats one or has one that failed | Fails |
+| `select` reported a `failure`, or ended without a result outside automatic mode | Fails |
+| `routes` names other checks than the configuration, for example because the configuration changed during the run | Fails |
+
+- **Named job**: Give the job the ID of its check. Use only letters, digits, hyphens and underscores in such an ID, and begin it with a letter.
+- **Split**: Give each part its own check in the configuration, so that the parts can go to different machines. The last step of each part sets one output. Its name is the check ID and its value is `strategy.job-total`. Declare every output at the job. A repeated part overwrites an output, so there are fewer outputs than parts and `required` fails. Take the part's number from `strategy.job-index`, as the example does, so that the parts always cover the whole suite.
+- **`hosted`**: List every other job in `needs`, separated by spaces.
+- **`unneeded`**: If a job decides which checks a change needs, pass the IDs of the others here, separated by spaces, and list that job in `hosted`. A named check may then be skipped or have no job, but it must not fail or be canceled. By default, no check may be skipped. An ID that is wrongly in this list hides a missing check, and nothing else reports it. The selector does not know this list and still gives these checks a route.
+
+GitHub keeps the results of the other jobs if you rerun only some of them. `required` counts a success from an earlier attempt, because the run and its commit are the same.
+
+The log of `required` shows the `needs` context. It contains `routes` with the IDs of candidates and fallbacks, which the summary of `select` shows as well. It does not contain the machine names and labels of the configuration. Do not use a name that should stay private as an ID.
 
 ## How the token is protected
 
@@ -200,6 +261,7 @@ The `select` job succeeds even if it reports a `failure`, because GitHub does no
 - The listing covers one repository. Work that the same machine does for another repository stays invisible unless the host service removes the acceptance label.
 - For `pull_request` events, the workflow definition comes from the pull request. Anyone who can push to the repository can change the pinned SHA or the policy. People with that access are [trusted by design](decisions.md#adr-005-trust-everyone-who-can-push-to-an-allowed-repository). A bot with push access is not, but it could write a workflow that skips the guard. Pinning does not prevent this, so do not give bots that access where the credential is available. There is a second reason. The guard refuses a run that a bot's push started. If a person then closes and reopens the pull request, the new run names only people, and the bot's commit can reach a local machine.
 - The age of a response depends on the runner's clock. If that clock is slow by as much as a response is old, the response looks new. The lookup before the listing exposes a clock that is more than a second behind, and the selection then stops with `stale` before it lists any runner.
+- It is not confirmed on the real service what a partial rerun of a matrix passes on. If the outputs of the earlier parts are missing, `required` fails, and you have to rerun all jobs.
 - The program does not compare the `target` of a fallback with its labels. A `linux-x64` fallback with `windows-2025` is accepted, and the check then runs on the wrong system.
 - If the selection stops before a decision, nothing has checked the configuration. The caller then uses the fallback entries as they are.
 - Redaction in logs is [not guaranteed](https://docs.github.com/en/actions/reference/security/secure-use). The log of a job on a local runner also names its machine. People who can read the logs of the private repository can see these names.
